@@ -282,10 +282,16 @@ def detect_browser() -> tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def build_launch_command(browser_path: str, profile_dir: str) -> list[str]:
+def build_launch_command(browser_path: str, profile_dir: str, proxy_host: str, proxy_port: int) -> list[str]:
+    """构造隔离启动命令；显式绑定本地代理，避免新 profile 回退直连。"""
+    host = str(proxy_host).strip() or _DEFAULT_PROXY_HOST
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    proxy_url = f"http://{host}:{int(proxy_port)}"
     return [
         browser_path,
         f"--user-data-dir={profile_dir}",
+        f"--proxy-server={proxy_url}",
         "--no-first-run",
         "--no-default-browser-check",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -606,6 +612,20 @@ def validate_profile_dir_for_delete(profile_dir: Any, other_profile_dirs: Option
     parts = Path(norm).parts
     if len(parts) < 3:
         raise ValueError(f"slot_a.profile_dir 层级过浅，拒绝删除: {norm}")
+
+    # 删除采用白名单边界，而不是依赖永远写不全的黑名单：
+    # profile 必须是 CLEAN_BROWSER_DIR 的直接子目录；项目目录显式排除。
+    app_dir_low = os.path.normcase(os.path.normpath(str(BASE_DIR)))
+    if low == app_dir_low or low.startswith(app_dir_low + os.sep):
+        raise ValueError(f"slot_a.profile_dir 指向应用项目目录，拒绝删除: {norm}")
+    clean_root = os.path.abspath(os.path.normpath(CLEAN_BROWSER_DIR))
+    clean_root_low = os.path.normcase(clean_root)
+    rel = os.path.relpath(norm, clean_root)
+    if low == clean_root_low or rel.startswith(".." + os.sep) or rel == ".." or os.path.isabs(rel):
+        raise ValueError(f"slot_a.profile_dir 不在 {clean_root} 内，拒绝删除: {norm}")
+    if os.path.dirname(rel):
+        raise ValueError(f"slot_a.profile_dir 必须是 {clean_root} 的直接子目录，拒绝删除: {norm}")
+
     if low in _FORBIDDEN_DELETE_EXACT:
         raise ValueError(f"slot_a.profile_dir 指向受保护目录，拒绝删除: {norm}")
     for tree in _FORBIDDEN_DELETE_TREES:
@@ -648,6 +668,36 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="GPT-1Plus1-Manager", version=APP_VERSION, lifespan=_lifespan)
+
+# 本地服务防护：Host 必须是 localhost/127.0.0.1/::1，且所有非安全方法必须带
+# 自定义头。HTML 表单和跨站 fetch 无法静默伪造该头；DNS rebinding 会因 Host 不匹配被拒绝。
+LOCAL_API_HEADER = "x-gpt-manager-request"
+LOCAL_API_HEADER_VALUE = "1"
+_LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _host_header_is_local(host_header: Optional[str]) -> bool:
+    if not host_header:
+        return False
+    host = host_header.strip()
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        hostname = host[1:end]
+    else:
+        hostname = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return hostname.lower() in _LOCAL_HOSTNAMES
+
+
+@app.middleware("http")
+async def local_api_guard(request, call_next):
+    if not _host_header_is_local(request.headers.get("host")):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "只允许通过 127.0.0.1 / localhost 访问本服务"})
+    if request.method.upper() not in _SAFE_METHODS and request.headers.get(LOCAL_API_HEADER) != LOCAL_API_HEADER_VALUE:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "缺少本机控制台请求头，已阻止跨站调用"})
+    return await call_next(request)
 
 
 @app.get("/")
@@ -770,7 +820,7 @@ def api_slot_launch(slot_id: str) -> Any:
         if not os.path.isdir(profile_dir):
             return _err(500, f"隔离目录不可用（不是目录）: {profile_dir}")
 
-        cmd = build_launch_command(browser, profile_dir)
+        cmd = build_launch_command(browser, profile_dir, host, port)
         try:
             proc = LAUNCHER(cmd)
         except Exception as e:  # noqa: BLE001
@@ -829,14 +879,43 @@ def _retire_and_promote_impl() -> JSONResponse:
 
     dir_a_raw = a.get("profile_dir") or ""
     dir_b_raw = b.get("profile_dir") or ""
+    b_non_empty = (b.get("status") != "empty") or (bool(b.get("profile_dir")) and bool(b.get("created_at")))
 
-    # 1) 安全校验 profile_dir
+    # 1) 在任何不可逆删除前，先完成 slot_a / slot_b 与新备用目录的全部可失败校验。
     try:
         dir_a = validate_profile_dir_for_delete(dir_a_raw, other_profile_dirs=[dir_b_raw])
     except ValueError as e:
         add("validate_slot_a_profile", False, str(e))
         return JSONResponse(status_code=400, content={"ok": False, "error": str(e), "steps": steps, "state": state})
     add("validate_slot_a_profile", True, f"待处理目录: {dir_a}")
+
+    planned_new_b_dir: Optional[str] = None
+    if b_non_empty:
+        try:
+            if not isinstance(dir_b_raw, str) or not dir_b_raw.strip() or not os.path.isabs(dir_b_raw):
+                raise ValueError("slot_b.profile_dir 不是有效绝对路径，拒绝扶正")
+            dir_b = os.path.normpath(dir_b_raw)
+            dir_a_low = os.path.normcase(dir_a)
+            dir_b_low = os.path.normcase(dir_b)
+            if dir_a_low == dir_b_low or dir_a_low.startswith(dir_b_low + os.sep) or dir_b_low.startswith(dir_a_low + os.sep):
+                raise ValueError("slot_a 与 slot_b 的 profile_dir 重叠，拒绝扶正")
+            if parse_iso_date(b.get("created_at")) is None:
+                raise ValueError("slot_b.created_at 缺失或不是合法日期，拒绝扶正")
+            kind_b = _entry_kind(dir_b)
+            if kind_b is None:
+                raise ValueError(f"slot_b.profile_dir 不存在，拒绝把空/新目录扶正为主力号: {dir_b}")
+            if kind_b in ("junction", "symlink"):
+                raise ValueError(f"slot_b.profile_dir 是链接/联接点（{kind_b}），拒绝扶正")
+            if kind_b != "dir":
+                raise ValueError(f"slot_b.profile_dir 不是目录，拒绝扶正: {dir_b}")
+            planned_new_b_dir = _next_clean_profile_dir(today, taken=[dir_b])
+        except (ValueError, RuntimeError) as e:
+            msg = str(e)
+            add("validate_slot_b_profile", False, msg)
+            return JSONResponse(status_code=400, content={"ok": False, "error": msg, "steps": steps, "state": state})
+        add("validate_slot_b_profile", True, f"备用号目录可用于扶正: {dir_b}", planned_new_slot_b_profile_dir=planned_new_b_dir)
+    else:
+        add("validate_slot_b_profile", True, "slot_b 为空，无需扶正校验", promoted=False)
 
     # 2) 检查 Chrome/Edge 进程是否占用 slot_a 的 profile_dir
     try:
@@ -851,7 +930,21 @@ def _retire_and_promote_impl() -> JSONResponse:
         return JSONResponse(status_code=409, content={"ok": False, "error": "请先关闭该窗口", "steps": steps, "state": state})
     add("check_profile_in_use", True, "未发现占用该 profile 的 Chrome / Edge 进程")
 
-    # 3) 删除 slot_a 的 profile_dir 整个目录
+    # 3) 先执行 Codex 精准清理：清理失败时不销毁 slot_a，避免不可逆半成品。
+    with CLEAN_LOCK:
+        clean_res = clean_codex(dry_run=False)
+    clean_ok = bool(clean_res.get("ok")) and clean_res.get("failed", 0) == 0
+    add(
+        "codex_clean",
+        clean_ok,
+        f"deleted={clean_res.get('deleted', 0)}, absent={clean_res.get('absent', 0)}, failed={clean_res.get('failed', 0)}",
+        result=clean_res,
+    )
+    if not clean_ok:
+        msg = "Codex 指纹清理存在失败项，已中止退役；slot_a 未删除、slot_b 未扶正"
+        return JSONResponse(status_code=500, content={"ok": False, "error": msg, "steps": steps, "state": state})
+
+    # 4) 删除 slot_a 的 profile_dir 整个目录
     try:
         if not os.path.lexists(dir_a):
             add("delete_slot_a_profile", True, f"目录不存在，无需删除: {dir_a}", status="absent", path=dir_a)
@@ -866,26 +959,7 @@ def _retire_and_promote_impl() -> JSONResponse:
         save_state(state)
         return JSONResponse(status_code=500, content={"ok": False, "error": msg, "steps": steps, "state": state})
 
-    # 4) 自动执行一次 Codex 精准清理
-    with CLEAN_LOCK:
-        clean_res = clean_codex(dry_run=False)
-    clean_ok = bool(clean_res.get("ok")) and clean_res.get("failed", 0) == 0
-    add(
-        "codex_clean",
-        clean_ok,
-        f"deleted={clean_res.get('deleted', 0)}, absent={clean_res.get('absent', 0)}, failed={clean_res.get('failed', 0)}",
-        result=clean_res,
-    )
-    if not clean_ok:
-        # 清理存在失败项：不扶正，slot_a 标记已退役，避免半成品状态
-        a["status"] = "retired"
-        a["pro_started_at"] = None
-        save_state(state)
-        msg = "Codex 指纹清理存在失败项，已中止扶正（slot_a 已标记为 retired）"
-        return JSONResponse(status_code=500, content={"ok": False, "error": msg, "steps": steps, "state": state})
-
     # 5) 扶正 slot_b（如非空）或仅标记 slot_a 退役
-    b_non_empty = (b.get("status") != "empty") or (bool(b.get("profile_dir")) and bool(b.get("created_at")))
     if b_non_empty:
         old_b = dict(b)
         a["label"] = old_b.get("label") or a.get("label") or "当前 Pro 主力号"
@@ -896,7 +970,7 @@ def _retire_and_promote_impl() -> JSONResponse:
         a["last_opened_at"] = old_b.get("last_opened_at")
         a["open_count"] = int(old_b.get("open_count") or 0)
         a["notes"] = old_b.get("notes") or ""
-        new_b_dir = _next_clean_profile_dir(today, taken=[a["profile_dir"] or ""])
+        new_b_dir = planned_new_b_dir or _next_clean_profile_dir(today, taken=[a["profile_dir"] or ""])
         slots["slot_b"] = {
             "label": DEFAULT_SLOT_B_LABEL,
             "profile_dir": new_b_dir,

@@ -62,6 +62,14 @@ def patched(**kw):
             setattr(A, k, v)
 
 
+def make_client() -> TestClient:
+    return TestClient(
+        A.app,
+        base_url="http://127.0.0.1",
+        headers={A.LOCAL_API_HEADER: A.LOCAL_API_HEADER_VALUE},
+    )
+
+
 # ---------------------------------------------------------------------
 # 1. state.json 默认初始化 / 原子读写
 # ---------------------------------------------------------------------
@@ -361,7 +369,7 @@ def t_update_api(tmp: Path) -> None:
     probe_calls: list[tuple[str, int]] = []
     fake_probe = lambda h, p, timeout=1.0: (probe_calls.append((h, p)) or True)  # noqa: E731
     with patched(STATE_FILE=sf, CODEX_ROOT=tmp / "no_codex", CODEX_ROAMING_DIR=tmp / "no_appdata", probe_tcp=fake_probe):
-        with TestClient(A.app) as client:
+        with make_client() as client:
             r = client.get("/api/status")
             j = r.json()
             expect_eq("GET /api/status → 200", r.status_code, 200)
@@ -423,7 +431,7 @@ def t_launch_api(tmp: Path) -> None:
         return FakeProc()
 
     with patched(STATE_FILE=sf, CODEX_ROOT=base / "no_codex", CODEX_ROAMING_DIR=base / "no_appdata"):
-        with TestClient(A.app) as client:
+        with make_client() as client:
             st = A.load_state()
             st["slots"]["slot_b"]["profile_dir"] = str(profile_b)
             A.save_state(st)
@@ -445,6 +453,7 @@ def t_launch_api(tmp: Path) -> None:
                 expect_eq("启动器只被调用一次", len(launched), 1)
                 expect_eq("命令第 0 项为探测到的 Chrome 路径", cmd[0] if cmd else None, chrome_path)
                 check("包含 --user-data-dir=<profile_dir>", f"--user-data-dir={profile_b}" in cmd)
+                check("启动命令显式绑定本地 HTTP 代理", "--proxy-server=http://127.0.0.1:17890" in cmd)
                 check("包含 --no-first-run", "--no-first-run" in cmd)
                 check("包含 --no-default-browser-check", "--no-default-browser-check" in cmd)
                 check("包含 --force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in cmd)
@@ -460,13 +469,14 @@ def t_launch_api(tmp: Path) -> None:
                 r3 = client.post("/api/slot/slot_zzz/launch")
                 expect_eq("未知槽位 launch → 404", r3.status_code, 404)
 
-    cmd = A.build_launch_command(r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\CleanBrowser\OpenAI_Pro_Next")
+    cmd = A.build_launch_command(r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\CleanBrowser\OpenAI_Pro_Next", "127.0.0.1", 17890)
     expect_eq(
         "build_launch_command 完整参数顺序",
         cmd,
         [
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"--user-data-dir=C:\CleanBrowser\OpenAI_Pro_Next",
+            "--proxy-server=http://127.0.0.1:17890",
             "--no-first-run",
             "--no-default-browser-check",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -538,7 +548,7 @@ def t_retire_guards(tmp: Path) -> None:
     section("8a. retire-and-promote：confirm 校验 / 占用拦截 / 删除路径安全护栏")
     env = build_retire_env(tmp, "retire_guards")
     with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=lambda: []):
-        with TestClient(A.app) as client:
+        with make_client() as client:
             seed_retire_state(env, "ready")
             r = client.post("/api/slot/retire-and-promote")
             check("缺少 confirm → 400", r.status_code == 400 and r.json().get("ok") is False, r.text[:140])
@@ -582,16 +592,16 @@ def t_retire_happy(tmp: Path) -> None:
         (557, 'chrome.exe --user-data-dir="C:\\CleanBrowser\\SomeOther"'),
     ]
     with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=lambda: decoys):
-        with TestClient(A.app) as client:
+        with make_client() as client:
             seed_retire_state(env, "ready")
             r = client.post("/api/slot/retire-and-promote", json={"confirm": True})
             j = r.json()
             expect_eq("成功路径 → HTTP 200", r.status_code, 200)
             steps = j.get("steps", [])
             check(
-                "返回 ok=True 且 5 个步骤按序全部成功",
+                "返回 ok=True 且 6 个步骤按序全部成功",
                 j.get("ok") is True
-                and [s["step"] for s in steps] == ["validate_slot_a_profile", "check_profile_in_use", "delete_slot_a_profile", "codex_clean", "promote_slot_b"]
+                and [s["step"] for s in steps] == ["validate_slot_a_profile", "validate_slot_b_profile", "check_profile_in_use", "codex_clean", "delete_slot_a_profile", "promote_slot_b"]
                 and all(s["ok"] for s in steps),
                 json.dumps(steps, ensure_ascii=False)[:400],
             )
@@ -646,7 +656,7 @@ def t_retire_empty_b(tmp: Path) -> None:
     section("8c. retire-and-promote：slot_b 为空时仅退役 slot_a")
     env = build_retire_env(tmp, "retire_empty_b")
     with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=lambda: []):
-        with TestClient(A.app) as client:
+        with make_client() as client:
             seed_retire_state(env, "empty")
             r = client.post("/api/slot/retire-and-promote", json={"confirm": True})
             j = r.json()
@@ -665,7 +675,7 @@ def t_retire_clean_failure(tmp: Path) -> None:
     env = build_retire_env(tmp, "retire_clean_fail")
     lock_path = env["codex"] / ".credentials.json"
     with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=lambda: []):
-        with TestClient(A.app) as client:
+        with make_client() as client:
             seed_retire_state(env, "ready")
             lock = open(lock_path, "rb")
             try:
@@ -674,11 +684,11 @@ def t_retire_clean_failure(tmp: Path) -> None:
             finally:
                 lock.close()
             expect_eq("清理失败 → HTTP 500", r.status_code, 500)
-            check("错误信息说明已中止扶正", "已中止扶正" in (j.get("error") or ""), str(j.get("error")))
+            check("错误信息说明已中止退役", "已中止退役" in (j.get("error") or ""), str(j.get("error")))
             steps = j.get("steps", [])
             check(
-                "步骤：删除成功 → codex_clean 失败 → 不执行 promote",
-                [s["step"] for s in steps] == ["validate_slot_a_profile", "check_profile_in_use", "delete_slot_a_profile", "codex_clean"]
+                "步骤：validate → codex_clean 失败 → 不执行 delete/promote",
+                [s["step"] for s in steps] == ["validate_slot_a_profile", "validate_slot_b_profile", "check_profile_in_use", "codex_clean"]
                 and steps[2]["ok"] is True and steps[3]["ok"] is False,
                 str([s["step"] for s in steps]),
             )
@@ -695,7 +705,7 @@ def t_retire_clean_failure(tmp: Path) -> None:
                 b["status"] == "nurturing" and b["profile_dir"] == str(env["b_dir"]) and b["created_at"] == "2026-12-20"
                 and (env["b_dir"] / "keep.txt").exists(),
             )
-            check("slot_a 标记 retired 避免半成品 active 状态", a["status"] == "retired" and a["pro_started_at"] is None and a["profile_dir"] == str(env["a_dir"]) and not env["a_dir"].exists())
+            check("slot_a 未删除且保持原 active_pro 状态（避免不可逆半成品）", a["status"] == "active_pro" and a["pro_started_at"] == "2026-12-28" and a["profile_dir"] == str(env["a_dir"]) and env["a_dir"].exists())
             check("未加锁的白名单项仍已清理，保护文件完好", not (env["codex"] / "installation_id").exists() and lock_path.exists() and (env["codex"] / "config.toml").exists())
 
 
@@ -706,7 +716,7 @@ def t_api_misc(tmp: Path) -> None:
     section("9. 前端托管 + POST /api/codex/clean 接口（临时目录）")
     env = build_retire_env(tmp, "api_misc")
     with patched(STATE_FILE=env["state_file"], CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], CLEAN_BROWSER_DIR=str(env["cb"]), probe_tcp=lambda h, p, timeout=1.0: True):
-        with TestClient(A.app) as client:
+        with make_client() as client:
             r = client.get("/")
             expect_eq("GET / → 200", r.status_code, 200)
             check("GET / 返回同源单文件 index.html 内容", "GPT-1Plus1-Manager" in r.text and "/api/status" in r.text and "modalRetire" in r.text)
@@ -809,6 +819,77 @@ def t_desktop_app(tmp: Path) -> None:
     check("app.ico 存在且为 ICO 头（00 00 01 00）", len(raw) > 1000 and raw[:4] == b"\x00\x00\x01\x00", f"size={len(raw)}")
 
 
+# ---------------------------------------------------------------------
+# 11. 对抗回归：本地 API 防护 / 删除白名单 / 扶正预检 / 前端防重复
+# ---------------------------------------------------------------------
+def t_adversarial_regressions(tmp: Path) -> None:
+    section("11. 对抗回归：本地 API 防护 / 删除白名单 / 扶正预检 / 前端防重复")
+    env = build_retire_env(tmp, "adversarial")
+
+    with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=lambda: []):
+        seed_retire_state(env, "ready")
+        raw = TestClient(A.app, base_url="http://127.0.0.1")
+        r = raw.post("/api/slot/slot_b/update", content='{"notes":"csrf"}', headers={"Content-Type": "text/plain"})
+        expect_eq("缺少自定义头的 text/plain POST（模拟表单 CSRF）→ 403", r.status_code, 403)
+        r = raw.post("/api/slot/slot_b/update", json={"notes": "csrf"}, headers={A.LOCAL_API_HEADER: "0"})
+        expect_eq("错误自定义头 POST → 403", r.status_code, 403)
+        st = A.load_state()
+        check("被拦截的 CSRF 请求未修改 state", st["slots"]["slot_b"]["notes"] == "备胎")
+
+        r = raw.get("/api/status", headers={"Host": "evil.example:18990"})
+        expect_eq("DNS-rebinding 风格 evil Host → 403", r.status_code, 403)
+        r = raw.get("/api/status", headers={"Host": "127.0.0.1.evil.example:18990"})
+        expect_eq("127.0.0.1 前缀欺骗 Host → 403", r.status_code, 403)
+        local = TestClient(A.app, base_url="http://localhost", headers={A.LOCAL_API_HEADER: A.LOCAL_API_HEADER_VALUE})
+        expect_eq("localhost Host + 正确头仍可访问", local.get("/api/status").status_code, 200)
+
+        with make_client() as client:
+            r = client.post("/api/slot/slot_b/update", json={"notes": "header-ok"})
+            check("正确自定义头 POST 正常执行", r.status_code == 200 and A.load_state()["slots"]["slot_b"]["notes"] == "header-ok", f"status={r.status_code}")
+
+    with patched(CLEAN_BROWSER_DIR=str(env["cb"]), BASE_DIR=env["cb"] / "GPT_Manager"):
+        for bad, label in [
+            (str(tmp / "outside" / "profile"), "CLEAN_BROWSER_DIR 外部路径"),
+            (str(env["cb"] / "OpenAI_Pro_New" / "nested"), "非直接子目录"),
+            (str(env["cb"] / "GPT_Manager"), "应用项目目录"),
+        ]:
+            raised = False
+            try:
+                A.validate_profile_dir_for_delete(bad, other_profile_dirs=[])
+            except ValueError:
+                raised = True
+            check(f"删除护栏拒绝 {label}", raised)
+        ok_path = A.validate_profile_dir_for_delete(str(env["a_dir"]), other_profile_dirs=[str(env["b_dir"])])
+        expect_eq("删除护栏仍允许 CLEAN_BROWSER_DIR 直接子 profile", ok_path, os.path.normpath(str(env["a_dir"])))
+
+    env2 = build_retire_env(tmp, "adversarial_missing_b")
+    shutil.rmtree(env2["b_dir"])
+    with patched(STATE_FILE=env2["state_file"], CLEAN_BROWSER_DIR=str(env2["cb"]), CODEX_ROOT=env2["codex"], CODEX_ROAMING_DIR=env2["appdir"], PROCESS_PROVIDER=lambda: []):
+        with make_client() as client:
+            seed_retire_state(env2, "ready")
+            r = client.post("/api/slot/retire-and-promote", json={"confirm": True})
+            j = r.json()
+            expect_eq("slot_b 目录缺失 → 400 拒绝扶正", r.status_code, 400)
+            check(
+                "slot_b 目录缺失时在 validate_slot_b_profile 阶段停止",
+                [s["step"] for s in j.get("steps", [])] == ["validate_slot_a_profile", "validate_slot_b_profile"] and j["steps"][-1]["ok"] is False,
+                str(j.get("steps")),
+            )
+            check(
+                "拒绝扶正前未删除 slot_a、未清理 Codex、state 未变",
+                env2["a_dir"].exists() and (env2["codex"] / "installation_id").exists()
+                and A.load_state()["slots"]["slot_a"]["profile_dir"] == str(env2["a_dir"]),
+            )
+
+    html = (HERE / "index.html").read_text(encoding="utf-8")
+    check("前端 API 请求统一携带 X-GPT-Manager-Request", "X-GPT-Manager-Request" in html)
+    check("前端 launch 有 in-flight 防重复点击保护", "launchInFlight" in html and "已忽略重复点击" in html)
+    check("前端按钮文案不再把 Edge 回退误称 Chrome", "一键隔离启动浏览器</button>" in html and "一键隔离启动 Chrome</button>" not in html)
+
+    cmd6 = A.build_launch_command("browser.exe", r"C:\CleanBrowser\P", "::1", 17890)
+    check("IPv6 代理地址自动加方括号", "--proxy-server=http://[::1]:17890" in cmd6, str(cmd6))
+
+
 def main() -> int:
     print("GPT-1Plus1-Manager selftest — 全部在临时目录中运行，不触碰真实 state / profile / .codex / 浏览器窗口")
     tmp_root = Path(tempfile.mkdtemp(prefix="gptmgr_selftest_"))
@@ -826,6 +907,7 @@ def main() -> int:
         t_retire_clean_failure(tmp_root)
         t_api_misc(tmp_root)
         t_desktop_app(tmp_root)
+        t_adversarial_regressions(tmp_root)
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
     print("\n" + "=" * 60)
