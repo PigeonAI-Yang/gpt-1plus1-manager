@@ -379,7 +379,7 @@
       </dl>
 
       <div class="card-btns">
-        <button class="btn primary" id="btnLaunchA" type="button">一键隔离启动 Chrome</button>
+        <button class="btn primary" id="btnLaunchA" type="button">一键隔离启动浏览器</button>
         <button class="btn ghost" id="btnEditA" type="button">编辑信息</button>
       </div>
     </section>
@@ -423,7 +423,7 @@
       </dl>
 
       <div class="card-btns">
-        <button class="btn primary" id="btnLaunchB" type="button">一键隔离启动 Chrome</button>
+        <button class="btn primary" id="btnLaunchB" type="button">一键隔离启动浏览器</button>
         <button class="btn ghost" id="btnEditB" type="button">启用 / 编辑</button>
       </div>
     </section>
@@ -515,7 +515,7 @@
   'use strict';
 
   var $ = function (id) { return document.getElementById(id); };
-  var state = { data: null, editSlotId: null };
+  var state = { data: null, editSlotId: null, launchInFlight: {} };
 
   var STATUS_LABELS = {
     empty: '空槽位',
@@ -583,7 +583,7 @@
 
   // ---------- API ----------
   function api(method, url, body) {
-    var opts = { method: method, headers: {}, cache: 'no-store' };
+    var opts = { method: method, headers: { 'X-GPT-Manager-Request': '1' }, cache: 'no-store' };
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -750,16 +750,26 @@
     });
   }
 
-  // ---------- 启动 Chrome ----------
+  // ---------- 启动隔离浏览器 ----------
   function launchSlot(slotId) {
     var name = slotId === 'slot_a' ? '槽位 A' : '槽位 B';
-    log('正在对 ' + name + ' 执行「一键隔离启动 Chrome」…', 'info');
+    if (state.launchInFlight[slotId]) {
+      log(name + ' 正在启动中，已忽略重复点击', 'warn');
+      return Promise.resolve(null);
+    }
+    var btn = $(slotId === 'slot_a' ? 'btnLaunchA' : 'btnLaunchB');
+    state.launchInFlight[slotId] = true;
+    if (btn) btn.disabled = true;
+    log('正在对 ' + name + ' 执行「一键隔离启动浏览器」…', 'info');
     return api('POST', '/api/slot/' + slotId + '/launch').then(function (r) {
       log('已启动 ' + (r.browser_source === 'edge' ? 'Edge' : 'Chrome') + '（pid=' + r.pid + '）→ ' + r.slot.profile_dir, 'ok');
       log('启动命令：' + r.command_line, 'muted');
       return refreshStatus(true);
     }).catch(function (e) {
       log('启动未执行：' + e.message, 'err');
+    }).then(function () {
+      delete state.launchInFlight[slotId];
+      if (btn) btn.disabled = false;
     });
   }
 

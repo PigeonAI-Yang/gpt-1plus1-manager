@@ -7,10 +7,10 @@
 ## 功能
 
 - **双槽位（1+1）**：`slot_a` 主力 Pro 号（4 周周期，满 21 天提示「第 4 周：可安全出 API 赠金」）、`slot_b` 接班备用号（养号满 14 天提示「已养满：可随时接班」）。
-- **代理防呆**：启动隔离 Chrome 前先 TCP 探测本地代理（默认 `127.0.0.1:17890`），不通直接拦截并报错，防止直连泄露 IP。
-- **一键隔离启动 Chrome**：`--user-data-dir=<slot profile_dir> --no-first-run --no-default-browser-check --force-webrtc-ip-handling-policy=disable_non_proxied_udp https://chatgpt.com`，每次打开自动记 `last_opened_at` / `open_count`。
+- **代理防呆 + 强制代理**：启动隔离浏览器前先 TCP 探测本地代理（默认 `127.0.0.1:17890`），不通直接拦截；启动命令显式携带 `--proxy-server=http://<proxy_host>:<proxy_port>`，避免全新隔离 profile 回退直连泄露 IP。
+- **一键隔离启动浏览器**：`--user-data-dir=<slot profile_dir> --proxy-server=<本地代理> --no-first-run --no-default-browser-check --force-webrtc-ip-handling-policy=disable_non_proxied_udp https://chatgpt.com`，每次打开自动记 `last_opened_at` / `open_count`；无 Chrome 时回退 Edge。
 - **Codex 指纹精准清理**：严格白名单（14 项，见下），`dry_run=true` 先预览，`false` 才逐项删除并返回核验结果；绝不递归删 `.codex` 根。
-- **主力号退役并扶正备用号**：检测 `slot_a` profile 是否被 Chrome 占用（占用则拒绝）→ 删除该 profile → 自动执行一次 Codex 清理 → `slot_b` 提升为 `slot_a`（`active_pro`、`pro_started_at`=今天）→ `slot_b` 重置为 `empty` 并分配新的干净目录。
+- **主力号退役并扶正备用号**：先校验 `slot_a` 删除边界、`slot_b` 真实目录 / 养号日期与新备用目录可分配性，再检测 `slot_a` profile 是否被 Chrome 占用（占用则拒绝）→ 先执行 Codex 清理（失败则不销毁任何 profile）→ 删除 `slot_a` profile → `slot_b` 提升为 `slot_a`（`active_pro`、`pro_started_at`=今天）→ `slot_b` 重置为 `empty` 并分配新的干净目录。
 
 ## 运行
 
@@ -23,7 +23,7 @@ python app.py          # → http://127.0.0.1:18990
 
 Windows 桌面入口：`GPT账号控制台.bat`（端口未监听时用 `pythonw` 隐藏启动服务并等待就绪，然后打开默认浏览器；端口已在监听则只打开页面）。
 
-自测：`python selftest.py`（181 项断言，全部在临时目录里跑，无真实副作用）。
+自测：`python selftest.py`（200 项断言，全部在临时目录里跑，无真实副作用）。
 
 ## 桌面端
 
@@ -70,6 +70,8 @@ pythonw desktop_app.py
 | POST | `/api/codex/clean` | body: `{dry_run: true\|false}`；`dry_run=true` 仅返回将删除清单，`false` 逐项删除并返回核验结果 |
 | POST | `/api/slot/retire-and-promote` | body: `{confirm: true}`；退役 `slot_a`、清理 Codex、扶正 `slot_b` |
 
+本地接口防护：所有请求的 `Host` 必须是 `127.0.0.1` / `localhost` / `::1`；所有非 `GET/HEAD/OPTIONS` 请求必须携带 `X-GPT-Manager-Request: 1`（前端已自动携带）。这可阻止 HTML 表单 / 跨站 fetch 的 CSRF 调用，以及 DNS rebinding 风格 Host 访问。
+
 ## Codex 清理白名单（写死在 `app.py`）
 
 根：`%CODEX_HOME%`（未设置时回退 `%USERPROFILE%\.codex`）与 `%APPDATA%\Codex\web`；仅以下 14 项，存在才删：
@@ -108,5 +110,7 @@ secrets\               (目录)
 
 ## 说明
 
-- 所有服务只绑 `127.0.0.1`，不对外暴露。
+- 所有服务只绑 `127.0.0.1`，不对外暴露；API 另做 Host 白名单与自定义头 CSRF 防护。
+- `retire-and-promote` 删除 profile 采用白名单边界：只允许删除 `CLEAN_BROWSER_DIR` 的直接子目录，并显式拒绝应用项目目录、链接 / 联接点和与其它槽位重叠的路径。
+- `slot_b` 目录不存在、不是目录、是链接 / 联接点或 `created_at` 非法时，退役操作会在任何不可逆删除前拒绝扶正。
 - 前端自带二次确认：执行清理 / 退役前先弹出将被删除的路径清单。
