@@ -746,6 +746,69 @@ def t_api_misc(tmp: Path) -> None:
             check("缺省 body 默认 dry_run=true（安全），此时 count=0", r.status_code == 200 and j["dry_run"] is True and j["count"] == 0)
 
 
+# ---------------------------------------------------------------------
+# 10. 桌面端入口 desktop_app 的纯函数（不拉起窗口 / 不碰 18990 真实服务）
+# ---------------------------------------------------------------------
+def t_desktop_app(tmp: Path) -> None:
+    section("10. desktop_app 纯函数（探测 / 自家服务判定 / 图标资产）")
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import desktop_app as D
+
+    expect_eq("desktop_app 可导入（pywebview 懒加载，未安装也可导入）且窗口标题正确", D.WINDOW_TITLE, "GPT-1Plus1-Manager")
+    check("窗口初始 1280×860 / 最小 960×640", (D.WINDOW_WIDTH, D.WINDOW_HEIGHT) == (1280, 860) and tuple(D.WINDOW_MIN_SIZE) == (960, 640))
+    expect_eq("单实例 Mutex 名固定", D.MUTEX_NAME, r"Local\GPT1Plus1Manager.DesktopApp")
+    check("focus_existing_window 找不到不存在的标题 → False", D.focus_existing_window("__GPT1Plus1_NoSuchWindow__") is False)
+
+    # 未监听的端口 → down
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    free_port = s.getsockname()[1]
+    s.close()
+    expect_eq("probe 未监听端口 → down", D.probe("127.0.0.1", free_port), ("down", None))
+
+    class _Handler(BaseHTTPRequestHandler):
+        mode = "own"
+
+        def do_GET(self):  # noqa: N802
+            if self.path != "/api/status":
+                self.send_response(404)
+                self.end_headers()
+                return
+            payload = {"app_version": "1.0.0", "slots": {}} if self.mode == "own" else {"hello": "world"}
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        state, status = D.probe("127.0.0.1", port)
+        check("probe 自家服务（app_version + slots）→ ours", state == "ours" and isinstance(status, dict) and status.get("app_version") == "1.0.0", f"state={state} status={status}")
+        _Handler.mode = "other"
+        expect_eq("probe 端口被别的程序占用 → foreign", D.probe("127.0.0.1", port), ("foreign", None))
+    finally:
+        _Handler.mode = "own"
+        srv.shutdown()
+        srv.server_close()
+
+    check("is_own_service：缺 slots / 缺 app_version / None → False", D.is_own_service({"app_version": "1.0.0"}) is False and D.is_own_service({"slots": {}}) is False and D.is_own_service(None) is False)
+    check("is_own_service：app_version + slots → True", D.is_own_service({"app_version": "1.0.0", "slots": {}}) is True)
+
+    icon = HERE / "app.ico"
+    raw = icon.read_bytes() if icon.is_file() else b""
+    check("app.ico 存在且为 ICO 头（00 00 01 00）", len(raw) > 1000 and raw[:4] == b"\x00\x00\x01\x00", f"size={len(raw)}")
+
+
 def main() -> int:
     print("GPT-1Plus1-Manager selftest — 全部在临时目录中运行，不触碰真实 state / profile / .codex / 浏览器窗口")
     tmp_root = Path(tempfile.mkdtemp(prefix="gptmgr_selftest_"))
@@ -762,6 +825,7 @@ def main() -> int:
         t_retire_empty_b(tmp_root)
         t_retire_clean_failure(tmp_root)
         t_api_misc(tmp_root)
+        t_desktop_app(tmp_root)
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
     print("\n" + "=" * 60)
