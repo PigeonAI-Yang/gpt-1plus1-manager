@@ -42,6 +42,19 @@ pythonw desktop_app.py
 - **图标**：`app.ico`（16/32/48/64/128/256 多尺寸，深色圆角底 + 亮色 1+1，由 Pillow 绘制）。窗口创建后尽力用 WinForms `Icon` 设为窗口图标；任务栏/快捷方式图标同时由 `.lnk` 的 IconLocation 兜底。
 - **快捷方式**（`.lnk`，可用 WScript.Shell 创建）：目标 `pythonw.exe` 完整路径，参数 `"<项目目录>\desktop_app.py"`，起始位置 `<项目目录>`，图标 `<项目目录>\app.ico`，描述 `GPT-1Plus1-Manager`。旧版 `GPT账号控制台.bat` 保留可用。
 
+## 质量门禁
+
+本地质量门禁四条命令：
+
+```powershell
+python -m ruff check .
+python -m mypy app.py desktop_app.py selftest.py scripts/guard.py
+python scripts/guard.py
+python selftest.py
+```
+
+CI 有两个并行 job：`selftest`（行为自测）与 `static`（Ruff + mypy + 仓库结构守卫）。结构守卫包含脱敏检查和行数棘轮：`app.py` / `index.html` / `selftest.py` / `desktop_app.py` 的允许行数固定写在 `scripts/guard_limits.json`，超过即失败；要增加行数必须同时减少其他行，或显式修改 limits 让变化在 PR 中可见。未列入 limits 的 tracked `.py` 文件（`scripts/guard.py` 除外）不得超过 400 行。
+
 ## 状态文件 `state.json`
 
 ```json

@@ -35,3 +35,30 @@ jobs:
 
       - name: Run selftest
         run: python selftest.py
+
+  static:
+    name: static
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install static check dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+
+      - name: Ruff
+        run: python -m ruff check .
+
+      - name: Mypy
+        run: python -m mypy app.py desktop_app.py selftest.py scripts/guard.py
+
+      - name: Repository guard
+        run: python scripts/guard.py
