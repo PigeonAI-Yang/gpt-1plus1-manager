@@ -33,13 +33,10 @@ Windows 桌面入口：`GPT账号控制台.bat`（端口未监听时用 `pythonw
 pythonw desktop_app.py
 ```
 
-- **单实例**：启动时先抢 Windows 命名 Mutex `Local\GPT1Plus1Manager.DesktopApp`；已有桌面窗口时不再开第二扇窗，而是 `FindWindowW`（标题精确为 `GPT-1Plus1-Manager`）找到已有窗口，`ShowWindow(SW_RESTORE)` + `SetForegroundWindow` 拉到前台后退出 0；找不到窗口也直接退出 0。Mutex 只约束桌面窗口实例，后台 `python app.py` 服务不受影响。
-- **探测 `127.0.0.1:18990`**：
-  - 未监听 → 本进程后台 daemon 线程起 `uvicorn.Server(Config(app, 127.0.0.1, 18990, log_level="warning"))`（owner 模式），等到 `server.started` 且端口可连再开窗；
-  - 已监听且 `GET /api/status` 是自家服务（含 `app_version` + `slots`）→ attach 复用，不启动第二个服务；
-  - 端口被其它程序占用 → 写日志后退出，不硬闯。
-- **窗口**：主线程用 [pywebview](https://pywebview.flowrl.com/) 6.x 打开原生窗口（Edge WebView2），标题 `GPT-1Plus1-Manager`，初始 1280×860，最小 960×640，可缩放；`webview.start()` 阻塞到窗口关闭。关闭后 owner 模式执行 `server.should_exit = True` + `thread.join()`，等内嵌服务退出、端口释放再退出进程；attach 模式不动原服务。
-- **回退**：pywebview 缺失或初始化失败时，用 `webbrowser.open` 打开页面并在 `logs/desktop.log` 写明原因（owner 回退时进程保持存活继续提供页面，与旧 `.bat` 行为一致）。
+- **单实例**：启动时先抢 Windows 命名 Mutex `Local\GPT1Plus1Manager.DesktopApp`；已有桌面窗口时不再开第二扇窗，而是 `FindWindowW`（标题精确为 `GPT-1Plus1-Manager`）找到已有窗口，`ShowWindow(SW_RESTORE)` + `SetForegroundWindow` 拉到前台后退出 0；找不到窗口也直接退出 0。Mutex 只约束桌面窗口实例。
+- **冷启动与接管 `127.0.0.1:18990`**：双击快捷方式就是冷启动；端口未监听时，本进程后台 daemon 线程起 `uvicorn.Server(Config(app, 127.0.0.1, 18990, log_level="warning"))`，等到 `server.started` 且端口可连再开窗。若端口上已有自家旧后台服务（例如先前由 `pythonw app.py` 启动），桌面端先 `POST /api/shutdown` 请它退出并等待端口释放，再由本进程接管；若旧服务停不掉则退出 3，不硬闯。端口被其它程序占用则写日志后退出 2。
+- **窗口即应用**：主线程用 [pywebview](https://pywebview.flowrl.com/) 6.x 打开原生窗口（Edge WebView2），标题 `GPT-1Plus1-Manager`，初始 1280×860，最小 960×640，可缩放；`webview.start()` 阻塞到窗口关闭。关闭窗口时窗口与后台服务一起退出：桌面进程执行 `server.should_exit = True` + `thread.join()`，等内嵌服务退出、18990 端口释放后进程结束；再次打开快捷方式会重新冷启动。
+- **回退**：pywebview 缺失或初始化失败时，用 `webbrowser.open` 打开页面并在 `logs/desktop.log` 写明原因（回退时进程保持存活继续提供页面，与旧 `.bat` 行为一致）。
 - **日志**：`logs/desktop.log`（桌面入口事件）与 `logs/server.log`（`pythonw` 下被重定向的 stdout/stderr）。
 - **依赖**：除 `fastapi` / `uvicorn` 外仅需 `pip install pywebview`（系统需有 WebView2 Runtime，Windows 11 自带）。
 - **图标**：`app.ico`（16/32/48/64/128/256 多尺寸，深色圆角底 + 亮色 1+1，由 Pillow 绘制）。窗口创建后尽力用 WinForms `Icon` 设为窗口图标；任务栏/快捷方式图标同时由 `.lnk` 的 IconLocation 兜底。
@@ -69,6 +66,7 @@ pythonw desktop_app.py
 | POST | `/api/slot/{slot_id}/launch` | 代理不通 → 409「代理 127.0.0.1:17890 未运行，已阻止启动以防直连泄露 IP」；通 → 以隔离 profile 启动 Chrome/Edge 并更新计数 |
 | POST | `/api/codex/clean` | body: `{dry_run: true\|false}`；`dry_run=true` 仅返回将删除清单，`false` 逐项删除并返回核验结果 |
 | POST | `/api/slot/retire-and-promote` | body: `{confirm: true}`；退役 `slot_a`、清理 Codex、扶正 `slot_b` |
+| POST | `/api/shutdown` | 仅对经 `app.py` 入口直接启动的服务有效：返回 200 后延迟 0.2s 触发 uvicorn 优雅退出并释放端口；TestClient/桌面内嵌服务返回 503 |
 
 本地接口防护：所有请求的 `Host` 必须是 `127.0.0.1` / `localhost` / `::1`；所有非 `GET/HEAD/OPTIONS` 请求必须携带 `X-GPT-Manager-Request: 1`（前端已自动携带）。这可阻止 HTML 表单 / 跨站 fetch 的 CSRF 调用，以及 DNS rebinding 风格 Host 访问。
 

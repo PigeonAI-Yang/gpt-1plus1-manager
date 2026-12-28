@@ -36,6 +36,9 @@ INDEX_FILE = BASE_DIR / "index.html"
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 18990
 
+# 仅当本模块经 app.py 入口直接启动时持有 uvicorn.Server；TestClient / desktop_app 内嵌服务为 None。
+_SERVER: Optional[uvicorn.Server] = None
+
 # ---- 浏览器 / 槽位常量 ----
 CLEAN_BROWSER_DIR = r"C:\CleanBrowser"
 DEFAULT_SLOT_A_DIR = r"C:\CleanBrowser\OpenAI_Pro_New"
@@ -1066,6 +1069,17 @@ def _retire_and_promote_impl() -> JSONResponse:
     return JSONResponse(status_code=200, content={"ok": True, "steps": steps, "state": state})
 
 
+@app.post("/api/shutdown")
+def api_shutdown() -> Any:
+    """请求经 app.py 入口启动的 uvicorn 优雅退出；内嵌/TestClient 场景明确拒绝。"""
+    if _SERVER is None:
+        return JSONResponse(status_code=503, content={"ok": False, "error": "服务不是经 app.py 入口启动，无法自停"})
+    timer = threading.Timer(0.2, setattr, (_SERVER, "should_exit", True))
+    timer.daemon = True
+    timer.start()
+    return {"ok": True}
+
+
 # =====================================================================
 # 入口
 # =====================================================================
@@ -1089,4 +1103,7 @@ def _ensure_pythonw_streams() -> None:
 if __name__ == "__main__":
     _ensure_pythonw_streams()
     load_state()
-    uvicorn.run(app, host=SERVER_HOST, port=SERVER_PORT, log_level="info", access_log=False)
+    config = uvicorn.Config(app, host=SERVER_HOST, port=SERVER_PORT, log_level="info", access_log=False)
+    server = uvicorn.Server(config)
+    _SERVER = server
+    server.run()
