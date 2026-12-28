@@ -23,11 +23,11 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, Optional
 
-from fastapi import Body, FastAPI
-from fastapi.responses import FileResponse, JSONResponse, Response
 import uvicorn
+from fastapi import Body, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 APP_VERSION = "1.0.0"
 BASE_DIR = Path(__file__).resolve().parent
@@ -433,7 +433,7 @@ def _rmtree_onerror(func: Any, path: str, exc_info: Any) -> None:
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
         func(path)
     except OSError:
-        raise exc_info[1]
+        raise exc_info[1] from None
 
 
 def _remove_entry(path: str) -> None:
@@ -731,7 +731,7 @@ def _next_clean_profile_dir(today: date, taken: Optional[list[str]] = None) -> s
 # FastAPI 应用
 # =====================================================================
 @asynccontextmanager
-async def _lifespan(_app: FastAPI):
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     _app.state.started_at = datetime.now().isoformat(timespec="seconds")
     load_state()  # 文件不存在时按默认初始化
     yield
@@ -762,7 +762,7 @@ def _host_header_is_local(host_header: Optional[str]) -> bool:
 
 
 @app.middleware("http")
-async def local_api_guard(request, call_next):
+async def local_api_guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     if not _host_header_is_local(request.headers.get("host")):
         return JSONResponse(status_code=403, content={"ok": False, "error": "只允许通过 127.0.0.1 / localhost 访问本服务"})
     if request.method.upper() not in _SAFE_METHODS and request.headers.get(LOCAL_API_HEADER) != LOCAL_API_HEADER_VALUE:
@@ -812,7 +812,7 @@ def api_status() -> dict[str, Any]:
 
 
 @app.post("/api/slot/{slot_id}/update")
-def api_slot_update(slot_id: str, body: Optional[dict[str, Any]] = Body(default=None)) -> Any:
+def api_slot_update(slot_id: str, body: Annotated[Optional[dict[str, Any]], Body()] = None) -> Any:
     if slot_id not in SLOT_IDS:
         return _err(404, f"未知槽位 {slot_id}（只允许 slot_a / slot_b）")
     if not isinstance(body, dict):
@@ -913,7 +913,7 @@ def api_slot_launch(slot_id: str) -> Any:
 
 
 @app.post("/api/codex/clean")
-def api_codex_clean(body: Optional[dict[str, Any]] = Body(default=None)) -> Any:
+def api_codex_clean(body: Annotated[Optional[dict[str, Any]], Body()] = None) -> Any:
     if body is None:
         body = {}
     if not isinstance(body, dict):
@@ -927,7 +927,7 @@ def api_codex_clean(body: Optional[dict[str, Any]] = Body(default=None)) -> Any:
 
 
 @app.post("/api/slot/retire-and-promote")
-def api_retire_and_promote(body: Optional[dict[str, Any]] = Body(default=None)) -> Any:
+def api_retire_and_promote(body: Annotated[Optional[dict[str, Any]], Body()] = None) -> Any:
     if not isinstance(body, dict) or body.get("confirm") is not True:
         return _err(400, "需要 confirm=true 二次确认", steps=[])
     with STATE_LOCK:

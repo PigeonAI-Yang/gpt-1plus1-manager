@@ -1,0 +1,116 @@
+#!/usr/bin/env python
+"""仓库结构守卫：脱敏检查、行数棘轮与后续结构规则的扩展点。"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+ROOT = Path(__file__).resolve().parents[1]
+LIMITS_FILE = Path("scripts/guard_limits.json")
+PERSONAL_TOKEN = "yang" + "da01"
+DEFAULT_PY_LINE_LIMIT = 400
+REQUIRED_LIMIT_FILES = ("app.py", "index.html", "selftest.py", "desktop_app.py")
+
+
+@dataclass(frozen=True)
+class RuleResult:
+    ok: bool
+    title: str
+    details: list[str]
+
+
+def tracked_files() -> list[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files"],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return sorted(line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip())
+
+
+def count_lines(path: Path) -> int:
+    return len(path.read_bytes().splitlines())
+
+
+def rule_no_personal_identifier() -> RuleResult:
+    """所有 tracked 文本文件不得包含个人用户名。"""
+    offenders: list[str] = []
+    for rel in tracked_files():
+        path = ROOT / rel
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            offenders.append(f"{rel}: 读取失败 {type(exc).__name__}: {exc}")
+            continue
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        if PERSONAL_TOKEN in text.lower():
+            offenders.append(f"{rel}: 含禁用个人标识")
+    return RuleResult(not offenders, "脱敏守卫：tracked 文本文件不含个人用户名", offenders)
+
+
+def rule_line_ratchet() -> RuleResult:
+    """核心大文件只能缩不能胀；未列入棘轮的小型 Python 文件不得超过 400 行。"""
+    details: list[str] = []
+    limits_path = ROOT / LIMITS_FILE
+    try:
+        raw_limits = json.loads(limits_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return RuleResult(False, "行数棘轮：无法读取 scripts/guard_limits.json", [f"{type(exc).__name__}: {exc}"])
+    if not isinstance(raw_limits, dict) or not all(isinstance(k, str) and isinstance(v, int) for k, v in raw_limits.items()):
+        return RuleResult(False, "行数棘轮：scripts/guard_limits.json 必须是 string→int 对象", [])
+    limits = {str(k).replace("\\", "/"): int(v) for k, v in raw_limits.items()}
+
+    for rel in REQUIRED_LIMIT_FILES:
+        if rel not in limits:
+            details.append(f"{rel}: 缺少行数上限配置")
+
+    for rel, limit in sorted(limits.items()):
+        path = ROOT / rel
+        if not path.is_file():
+            details.append(f"{rel}: limits 中列出的文件不存在")
+            continue
+        lines = count_lines(path)
+        if lines > limit:
+            details.append(f"{rel}: {lines} 行，超过上限 {limit} 行")
+
+    tracked = tracked_files()
+    for rel in tracked:
+        if not rel.endswith(".py") or rel == "scripts/guard.py" or rel in limits:
+            continue
+        lines = count_lines(ROOT / rel)
+        if lines > DEFAULT_PY_LINE_LIMIT:
+            details.append(f"{rel}: {lines} 行，超过未列入棘轮 Python 文件上限 {DEFAULT_PY_LINE_LIMIT} 行")
+
+    return RuleResult(not details, "行数棘轮：核心文件未超过上限，其他 Python 文件保持小型化", details)
+
+
+Rule = Callable[[], RuleResult]
+RULES: list[Rule] = [
+    rule_no_personal_identifier,
+    rule_line_ratchet,
+]
+
+
+def main() -> int:
+    failed = 0
+    for rule in RULES:
+        result = rule()
+        print(f"[{'PASS' if result.ok else 'FAIL'}] {result.title}")
+        for detail in result.details:
+            print(f"  - {detail}")
+        if not result.ok:
+            failed += 1
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -17,13 +17,15 @@ import sys
 import tempfile
 from datetime import date
 from pathlib import Path
+from typing import Any, Iterable, Iterator
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import app as A  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+
+import app as A  # noqa: E402
 
 _PASS = 0
 _FAIL = 0
@@ -51,7 +53,7 @@ def section(title: str) -> None:
 
 
 @contextlib.contextmanager
-def patched(**kw):
+def patched(**kw: Any) -> Iterator[None]:
     old = {k: getattr(A, k) for k in kw}
     try:
         for k, v in kw.items():
@@ -68,6 +70,57 @@ def make_client() -> TestClient:
         base_url="http://127.0.0.1",
         headers={A.LOCAL_API_HEADER: A.LOCAL_API_HEADER_VALUE},
     )
+
+
+def _env_fingerprint(paths: Iterable[str | Path]) -> dict[str, dict[str, Any]]:
+    """记录路径存在性与浅层指纹；目录只看顶层条目，不递归深扫。"""
+    result: dict[str, dict[str, Any]] = {}
+    for raw_path in paths:
+        path = Path(raw_path)
+        key = str(path)
+        try:
+            if not os.path.lexists(path):
+                result[key] = {"type": "absent"}
+                continue
+            st = path.stat()
+            if path.is_file():
+                result[key] = {"type": "file", "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+                continue
+            if path.is_dir():
+                entries: list[dict[str, Any]] = []
+                with os.scandir(path) as scan:
+                    for entry in scan:
+                        try:
+                            entry_st = entry.stat(follow_symlinks=False)
+                            entries.append(
+                                {
+                                    "name": entry.name,
+                                    "size": entry_st.st_size,
+                                    "mtime_ns": entry_st.st_mtime_ns,
+                                    "is_dir": entry.is_dir(follow_symlinks=False),
+                                }
+                            )
+                        except OSError as exc:
+                            entries.append({"name": entry.name, "error": type(exc).__name__})
+                entries.sort(key=lambda item: str(item["name"]))
+                result[key] = {"type": "dir", "entries": entries}
+                continue
+            result[key] = {"type": "other", "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        except OSError as exc:
+            result[key] = {"type": "error", "error": type(exc).__name__}
+    return result
+
+
+def _real_isolation_paths() -> list[Path]:
+    appdata = os.environ.get("APPDATA")
+    roaming = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    return [
+        Path(r"C:\CleanBrowser\OpenAI_Pro_New"),
+        Path(r"C:\CleanBrowser\OpenAI_Pro_Next"),
+        HERE / "state.json",
+        Path.home() / ".codex",
+        roaming / "Codex",
+    ]
 
 
 # ---------------------------------------------------------------------
@@ -116,13 +169,13 @@ def t_days() -> None:
     section("2. 派生天数计算（固定 today=2026-12-29）")
     today = date(2026, 12, 29)
 
-    def slot_a(pro, created=None):
+    def slot_a(pro: str | None, created: str | None = None) -> dict[str, Any]:
         s = A.default_state()["slots"]["slot_a"]
         s["pro_started_at"] = pro
         s["created_at"] = created
         return s
 
-    def slot_b(created):
+    def slot_b(created: str | None) -> dict[str, Any]:
         s = A.default_state()["slots"]["slot_b"]
         s["created_at"] = created
         return s
@@ -367,7 +420,11 @@ def t_update_api(tmp: Path) -> None:
     base.mkdir(parents=True)
     sf = base / "state.json"
     probe_calls: list[tuple[str, int]] = []
-    fake_probe = lambda h, p, timeout=1.0: (probe_calls.append((h, p)) or True)  # noqa: E731
+
+    def fake_probe(h: str, p: int, timeout: float = 1.0) -> bool:
+        probe_calls.append((h, p))
+        return True
+
     with patched(STATE_FILE=sf, CODEX_ROOT=tmp / "no_codex", CODEX_ROAMING_DIR=tmp / "no_appdata", probe_tcp=fake_probe):
         with make_client() as client:
             r = client.get("/api/status")
@@ -426,7 +483,7 @@ def t_launch_api(tmp: Path) -> None:
     class FakeProc:
         pid = 4321
 
-    def fake_launcher(cmd):
+    def fake_launcher(cmd: list[str]) -> FakeProc:
         launched.append(list(cmd))
         return FakeProc()
 
@@ -783,7 +840,7 @@ def t_desktop_app(tmp: Path) -> None:
     class _Handler(BaseHTTPRequestHandler):
         mode = "own"
 
-        def do_GET(self):  # noqa: N802
+        def do_GET(self) -> None:  # noqa: N802
             if self.path != "/api/status":
                 self.send_response(404)
                 self.end_headers()
@@ -796,7 +853,7 @@ def t_desktop_app(tmp: Path) -> None:
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: Any) -> None:
             pass
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -840,7 +897,7 @@ def t_desktop_app(tmp: Path) -> None:
     class _ShutdownHandler(BaseHTTPRequestHandler):
         deny = False
 
-        def do_POST(self):  # noqa: N802
+        def do_POST(self) -> None:  # noqa: N802
             valid = (
                 self.path == "/api/shutdown"
                 and self.headers.get(A.LOCAL_API_HEADER) == A.LOCAL_API_HEADER_VALUE
@@ -855,7 +912,7 @@ def t_desktop_app(tmp: Path) -> None:
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: Any) -> None:
             pass
 
     shutdown_srv = ThreadingHTTPServer(("127.0.0.1", 0), _ShutdownHandler)
@@ -898,8 +955,8 @@ def t_desktop_app(tmp: Path) -> None:
     expect_eq("wait_port_free 端口关闭后 → True", D.wait_port_free("127.0.0.1", listen_port, timeout=0.5), True)
 
     icon = HERE / "app.ico"
-    raw = icon.read_bytes() if icon.is_file() else b""
-    check("app.ico 存在且为 ICO 头（00 00 01 00）", len(raw) > 1000 and raw[:4] == b"\x00\x00\x01\x00", f"size={len(raw)}")
+    icon_raw = icon.read_bytes() if icon.is_file() else b""
+    check("app.ico 存在且为 ICO 头（00 00 01 00）", len(icon_raw) > 1000 and icon_raw[:4] == b"\x00\x00\x01\x00", f"size={len(icon_raw)}")
 
 
 # ---------------------------------------------------------------------
@@ -1033,14 +1090,14 @@ def t_original_adversarial_report(tmp: Path) -> None:
             except ValueError as e:
                 got = f"raised: {e}"
             expect_eq(f"B3 删除护栏把{label}写法规范化为同一真实目录", got, canonical_a)
-        for bad, label in [
+        for bad_path, label in [
             ((chr(92) * 2 + "?" + chr(92) + "C:" + chr(92) + "Windows" + chr(92) + "System32"), "verbatim 受保护路径"),
             ("\\localhost\C$\Windows\System32", "UNC 管理共享"),
             (r"C:\PROGRA~1\Google", "8.3 短名"),
         ]:
             raised = False
             try:
-                A.validate_profile_dir_for_delete(bad, other_profile_dirs=[])
+                A.validate_profile_dir_for_delete(bad_path, other_profile_dirs=[])
             except ValueError:
                 raised = True
             check(f"B3 删除护栏拒绝 {label}", raised)
@@ -1061,6 +1118,7 @@ def t_original_adversarial_report(tmp: Path) -> None:
         check("B2 占用拦截后临时 profile 与 Codex 均未被动过", env["a_dir"].is_dir() and (env["codex"] / "installation_id").exists())
 
     # B5：超出 C long / 端口范围的 proxy_port 只能表现为代理不通，不得让 status 500。
+    probe_result: object
     try:
         probe_result = A.probe_tcp("127.0.0.1", 10**30)
     except OverflowError:
@@ -1090,9 +1148,30 @@ def t_original_adversarial_report(tmp: Path) -> None:
         "refreshStatus(false).then(function (data)" in html and "if (!data)" in html and "data-loaded" in html,
     )
 
+
+# ---------------------------------------------------------------------
+# 13. 测试隔离哨兵自身行为
+# ---------------------------------------------------------------------
+def t_isolation_sentinel(tmp: Path) -> None:
+    section("13. 测试隔离哨兵（纯临时目录自测）")
+    root = tmp / "sentinel"
+    root.mkdir()
+    probe_file = root / "probe.txt"
+    probe_file.write_text("one", encoding="utf-8")
+    paths = [root, probe_file, root / "missing"]
+    first = _env_fingerprint(paths)
+    second = _env_fingerprint(paths)
+    check("隔离哨兵：路径未变化时两次指纹一致", first == second)
+    probe_file.write_text("changed", encoding="utf-8")
+    third = _env_fingerprint(paths)
+    check("隔离哨兵：修改一个文件后检出指纹变化", third != first and third[str(probe_file)] != first[str(probe_file)])
+
+
 def main() -> int:
     print("GPT-1Plus1-Manager selftest — 全部在临时目录中运行，不触碰真实 state / profile / .codex / 浏览器窗口")
     tmp_root = Path(tempfile.mkdtemp(prefix="gptmgr_selftest_"))
+    isolation_paths = _real_isolation_paths()
+    isolation_before = _env_fingerprint(isolation_paths)
     try:
         t_state(tmp_root)
         t_days()
@@ -1109,7 +1188,11 @@ def main() -> int:
         t_desktop_app(tmp_root)
         t_adversarial_regressions(tmp_root)
         t_original_adversarial_report(tmp_root)
+        t_isolation_sentinel(tmp_root)
     finally:
+        isolation_after = _env_fingerprint(isolation_paths)
+        changed = [str(path) for path in isolation_paths if isolation_before.get(str(path)) != isolation_after.get(str(path))]
+        check("真实环境隔离哨兵：真实 profile / state / Codex 路径前后指纹一致", not changed, "变化项: " + ", ".join(changed))
         shutil.rmtree(tmp_root, ignore_errors=True)
     print("\n" + "=" * 60)
     print(f"selftest 汇总: PASS={_PASS}  FAIL={_FAIL}")
