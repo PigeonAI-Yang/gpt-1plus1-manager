@@ -23,7 +23,7 @@ python app.py          # → http://127.0.0.1:18990
 
 Windows 桌面入口：`GPT账号控制台.bat`（端口未监听时用 `pythonw` 隐藏启动服务并等待就绪，然后打开默认浏览器；端口已在监听则只打开页面）。
 
-自测：`python selftest.py`（200 项断言，全部在临时目录里跑，无真实副作用）。
+自测：`python selftest.py`（221 项断言，全部在临时目录里跑，无真实副作用）。
 
 ## 桌面端
 
@@ -65,7 +65,7 @@ pythonw desktop_app.py
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/status` | `state.json` 全部内容 + 实时探测（`proxy_alive`、`chrome_path`、`codex_residue_files`）+ 派生天数（`slot_a_week4_ready`、`slot_b_nurture_ready` 等） |
-| POST | `/api/slot/{slot_id}/update` | body: `{label, status, created_at, pro_started_at, notes}`，只改传入字段 |
+| POST | `/api/slot/{slot_id}/update` | body: `{label, status, created_at, pro_started_at, notes}`，只改传入字段；日期范围限制为 `2000-01-01..2100-12-31` |
 | POST | `/api/slot/{slot_id}/launch` | 代理不通 → 409「代理 127.0.0.1:17890 未运行，已阻止启动以防直连泄露 IP」；通 → 以隔离 profile 启动 Chrome/Edge 并更新计数 |
 | POST | `/api/codex/clean` | body: `{dry_run: true\|false}`；`dry_run=true` 仅返回将删除清单，`false` 逐项删除并返回核验结果 |
 | POST | `/api/slot/retire-and-promote` | body: `{confirm: true}`；退役 `slot_a`、清理 Codex、扶正 `slot_b` |

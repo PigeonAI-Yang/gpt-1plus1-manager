@@ -60,6 +60,8 @@ SLOT_B_NURTURE_DAYS = 14        # 满 14 天养满可接班
 _DEFAULT_PROXY_HOST = "127.0.0.1"
 _DEFAULT_PROXY_PORT = 17890
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MIN_SLOT_DATE = date(2000, 1, 1)
+MAX_SLOT_DATE = date(2100, 12, 31)
 
 # =====================================================================
 # Codex 清理白名单（逐项硬编码；绝不递归 .codex 根，绝不通配）
@@ -138,7 +140,7 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
         state["proxy_host"] = defaults["proxy_host"]
     try:
         state["proxy_port"] = int(state.get("proxy_port", defaults["proxy_port"]))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         state["proxy_port"] = defaults["proxy_port"]
     raw_slots = state.get("slots")
     slots_raw: dict[str, Any] = raw_slots if isinstance(raw_slots, dict) else {}
@@ -207,6 +209,13 @@ def parse_iso_date(value: Any) -> Optional[date]:
         return None
 
 
+def _iso_after_days(start: date, days: int) -> Optional[str]:
+    try:
+        return (start + timedelta(days=days)).isoformat()
+    except OverflowError:
+        return None
+
+
 def _enrich_slot(slot_id: str, slot: dict[str, Any], today: date) -> dict[str, Any]:
     out = dict(slot)
     out["slot_id"] = slot_id
@@ -222,8 +231,8 @@ def _enrich_slot(slot_id: str, slot: dict[str, Any], today: date) -> dict[str, A
             out["days_left_to_4weeks"] = max(0, SLOT_A_CYCLE_DAYS - elapsed)
             out["week4_cashout_ready"] = ready
             out["progress_pct_4weeks"] = round(min(elapsed, SLOT_A_CYCLE_DAYS) / SLOT_A_CYCLE_DAYS * 100, 1)
-            out["week4_ready_date"] = (start + timedelta(days=SLOT_A_CASHOUT_DAY)).isoformat()
-            out["cycle_end_date"] = (start + timedelta(days=SLOT_A_CYCLE_DAYS)).isoformat()
+            out["week4_ready_date"] = _iso_after_days(start, SLOT_A_CASHOUT_DAY)
+            out["cycle_end_date"] = _iso_after_days(start, SLOT_A_CYCLE_DAYS)
             out["cashout_badge"] = "第 4 周：可安全出 API 赠金" if ready else None
         else:
             out["elapsed_days"] = None
@@ -242,7 +251,7 @@ def _enrich_slot(slot_id: str, slot: dict[str, Any], today: date) -> dict[str, A
             out["days_left_to_nurture"] = max(0, SLOT_B_NURTURE_DAYS - days)
             out["nurture_ready"] = ready
             out["progress_pct_nurture"] = round(min(days, SLOT_B_NURTURE_DAYS) / SLOT_B_NURTURE_DAYS * 100, 1)
-            out["nurture_ready_date"] = (start + timedelta(days=SLOT_B_NURTURE_DAYS)).isoformat()
+            out["nurture_ready_date"] = _iso_after_days(start, SLOT_B_NURTURE_DAYS)
             out["nurture_badge"] = "已养满：可随时接班" if ready else None
         else:
             out["nurture_days"] = None
@@ -265,9 +274,15 @@ def _err(status_code: int, message: str, **extra: Any) -> JSONResponse:
 # =====================================================================
 def probe_tcp(host: str, port: int, timeout: float = 1.0) -> bool:
     try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
+        port_i = int(port)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if port_i < 1 or port_i > 65535:
+        return False
+    try:
+        with socket.create_connection((host, port_i), timeout=timeout):
             return True
-    except (OSError, ValueError):
+    except (OSError, ValueError, OverflowError):
         return False
 
 
@@ -533,22 +548,74 @@ def _query_process_command_lines() -> list[tuple[int, str]]:
     return out
 
 
+def _strip_windows_verbatim_prefix(path: str) -> str:
+    r"""去掉 Windows \\?\ / \\?\UNC\ verbatim 前缀，得到可比较的常规路径拼写。"""
+    p = path
+    lower = p.lower()
+    if lower.startswith("\\\\?\\unc\\"):
+        return "\\\\" + p[8:]
+    if lower.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def canonicalize_path_for_identity(path: str) -> str:
+    r"""按 Windows 文件命名语义规范化路径拼写。
+
+    `os.path.normpath` 不会去末尾点/空格，也不理解 `\?\` verbatim 前缀；
+    这些写法在正常（非 verbatim）Windows 文件 API 下会解析到同一目录。
+    删除边界和进程占用匹配必须使用这个身份形式，否则字符串比较会被绕过。
+    """
+    p = str(path)
+    if len(p) >= 2 and p[0] == p[-1] == '"':
+        p = p[1:-1]
+    if os.name == "nt":
+        p = p.replace("/", chr(92))
+    p = _strip_windows_verbatim_prefix(p)
+    p = os.path.normpath(p)
+    drive, rest = os.path.splitdrive(p)
+    parts = []
+    for part in rest.split(os.sep):
+        if part not in ("", ".", ".."):
+            part = part.rstrip(" .")
+        parts.append(part)
+    return drive + os.sep.join(parts)
+
+
+def _path_identity_key(path: str) -> str:
+    return os.path.normcase(canonicalize_path_for_identity(path))
+
+
+_USER_DATA_DIR_RE = re.compile(r"--user-data-dir(?:=|\s+)(\"[^\"]+\"|\S+)", re.IGNORECASE)
+
+
 def find_processes_using_path(path: str, provider: Optional[Callable[[], list[tuple[int, str]]]] = None) -> list[dict[str, Any]]:
-    """按进程命令行是否包含 profile 路径判断占用（边界匹配，OpenAI_Pro_New 不误配 OpenAI_Pro_New2）。"""
+    """按进程命令行是否使用 profile 路径判断占用（边界匹配，OpenAI_Pro_New 不误配 OpenAI_Pro_New2）。"""
     if not path:
         return []
     getter = provider or _query_process_command_lines
     procs = getter()
-    target = os.path.normcase(os.path.normpath(path))
-    variants = {target, target.replace("\\", "/")}
-    pattern = re.compile(r"(?:%s)(?=$|[\s\"'\\/])" % "|".join(re.escape(v) for v in variants))
+    target = canonicalize_path_for_identity(path)
+    target_key = os.path.normcase(target)
+    boundary_chars = {" ", chr(9), chr(13), chr(10), chr(34), chr(39), "/", chr(92)}
     hits: list[dict[str, Any]] = []
     seen: set[int] = set()
     for pid, cmdline in procs:
         if not cmdline or pid in seen:
             continue
         normalized = os.path.normcase(cmdline)
-        if pattern.search(normalized):
+        exact_arg_hit = False
+        for match in _USER_DATA_DIR_RE.finditer(cmdline):
+            candidate_key = _path_identity_key(match.group(1))
+            if candidate_key == target_key or candidate_key.startswith(target_key + os.sep):
+                exact_arg_hit = True
+                break
+        substring_hit = False
+        pos = normalized.find(target_key)
+        if pos >= 0:
+            end = pos + len(target_key)
+            substring_hit = end == len(normalized) or normalized[end] in boundary_chars
+        if exact_arg_hit or substring_hit:
             seen.add(pid)
             hits.append({"pid": pid, "command_line": " ".join(cmdline.split())})
     return hits
@@ -605,9 +672,9 @@ def validate_profile_dir_for_delete(profile_dir: Any, other_profile_dirs: Option
     """校验 slot_a 的 profile_dir 是否可以被整目录删除；不合法抛 ValueError。"""
     if not isinstance(profile_dir, str) or not profile_dir.strip():
         raise ValueError("slot_a.profile_dir 为空，拒绝删除")
-    if not os.path.isabs(profile_dir):
+    norm = canonicalize_path_for_identity(profile_dir)
+    if not os.path.isabs(norm):
         raise ValueError(f"slot_a.profile_dir 不是绝对路径，拒绝删除: {profile_dir!r}")
-    norm = os.path.normpath(profile_dir)
     low = os.path.normcase(norm)
     parts = Path(norm).parts
     if len(parts) < 3:
@@ -772,9 +839,11 @@ def api_slot_update(slot_id: str, body: Optional[dict[str, Any]] = Body(default=
                 if not isinstance(v, str) or not _DATE_RE.match(v.strip()):
                     return _err(400, f"{key} 必须是 YYYY-MM-DD 或 null")
                 try:
-                    datetime.strptime(v.strip(), "%Y-%m-%d")
+                    parsed_date = datetime.strptime(v.strip(), "%Y-%m-%d").date()
                 except ValueError:
                     return _err(400, f"{key} 不是合法日期: {v}")
+                if parsed_date < MIN_SLOT_DATE or parsed_date > MAX_SLOT_DATE:
+                    return _err(400, f"{key} 超出允许范围 {MIN_SLOT_DATE.isoformat()}..{MAX_SLOT_DATE.isoformat()}: {v}")
                 updates[key] = v.strip()
     if "notes" in body:
         v = body["notes"]

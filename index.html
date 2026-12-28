@@ -1013,7 +1013,11 @@
 
   // ---------- 启动 ----------
   log('GPT-1Plus1-Manager 控制台已加载，正在连接本地服务…', 'info');
-  refreshStatus(false).then(function () {
+  refreshStatus(false).then(function (data) {
+    if (!data) {
+      document.documentElement.setAttribute('data-load-error', '1');
+      return;
+    }
     document.documentElement.setAttribute('data-loaded', '1');
   });
 })();
