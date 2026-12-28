@@ -23,7 +23,27 @@ python app.py          # → http://127.0.0.1:18990
 
 Windows 桌面入口：`GPT账号控制台.bat`（端口未监听时用 `pythonw` 隐藏启动服务并等待就绪，然后打开默认浏览器；端口已在监听则只打开页面）。
 
-自测：`python selftest.py`（171 项断言，全部在临时目录里跑，无真实副作用）。
+自测：`python selftest.py`（181 项断言，全部在临时目录里跑，无真实副作用）。
+
+## 桌面端
+
+`desktop_app.py` 是单进程自包含的桌面入口（窗口即应用，无控制台窗口，用 `pythonw` 启动）：
+
+```powershell
+pythonw desktop_app.py
+```
+
+- **单实例**：启动时先抢 Windows 命名 Mutex `Local\GPT1Plus1Manager.DesktopApp`；已有桌面窗口时不再开第二扇窗，而是 `FindWindowW`（标题精确为 `GPT-1Plus1-Manager`）找到已有窗口，`ShowWindow(SW_RESTORE)` + `SetForegroundWindow` 拉到前台后退出 0；找不到窗口也直接退出 0。Mutex 只约束桌面窗口实例，后台 `python app.py` 服务不受影响。
+- **探测 `127.0.0.1:18990`**：
+  - 未监听 → 本进程后台 daemon 线程起 `uvicorn.Server(Config(app, 127.0.0.1, 18990, log_level="warning"))`（owner 模式），等到 `server.started` 且端口可连再开窗；
+  - 已监听且 `GET /api/status` 是自家服务（含 `app_version` + `slots`）→ attach 复用，不启动第二个服务；
+  - 端口被其它程序占用 → 写日志后退出，不硬闯。
+- **窗口**：主线程用 [pywebview](https://pywebview.flowrl.com/) 6.x 打开原生窗口（Edge WebView2），标题 `GPT-1Plus1-Manager`，初始 1280×860，最小 960×640，可缩放；`webview.start()` 阻塞到窗口关闭。关闭后 owner 模式执行 `server.should_exit = True` + `thread.join()`，等内嵌服务退出、端口释放再退出进程；attach 模式不动原服务。
+- **回退**：pywebview 缺失或初始化失败时，用 `webbrowser.open` 打开页面并在 `logs/desktop.log` 写明原因（owner 回退时进程保持存活继续提供页面，与旧 `.bat` 行为一致）。
+- **日志**：`logs/desktop.log`（桌面入口事件）与 `logs/server.log`（`pythonw` 下被重定向的 stdout/stderr）。
+- **依赖**：除 `fastapi` / `uvicorn` 外仅需 `pip install pywebview`（系统需有 WebView2 Runtime，Windows 11 自带）。
+- **图标**：`app.ico`（16/32/48/64/128/256 多尺寸，深色圆角底 + 亮色 1+1，由 Pillow 绘制）。窗口创建后尽力用 WinForms `Icon` 设为窗口图标；任务栏/快捷方式图标同时由 `.lnk` 的 IconLocation 兜底。
+- **快捷方式**（`.lnk`，可用 WScript.Shell 创建）：目标 `pythonw.exe` 完整路径，参数 `"<项目目录>\desktop_app.py"`，起始位置 `<项目目录>`，图标 `<项目目录>\app.ico`，描述 `GPT-1Plus1-Manager`。旧版 `GPT账号控制台.bat` 保留可用。
 
 ## 状态文件 `state.json`
 
@@ -74,6 +94,17 @@ secrets\               (目录)
 **绝不触碰**：`config.toml`、`.env`、`worktrees`、`skills`、`agents`、`projects`、`memories`、`sessions`、`*.sqlite` 及主 Chrome 配置；不对 `.codex` 根递归删除。删除前会做路径规范化校验，路径必须严格等于白名单解析结果。
 
 > 白名单位置在 `app.py` 的 `CODEX_*` 常量里；根目录读 `CODEX_HOME`（未设置时 `~/.codex`）与 `%APPDATA%`，不写死用户名。要增减白名单条目改 `CODEX_FILE_NAMES` / `CODEX_DIR_NAMES`；slot 默认目录在 `CLEAN_BROWSER_DIR` / `DEFAULT_SLOT_*`（默认 `C:\CleanBrowser\...`）。
+
+## CI
+
+`.github/workflows/ci.yml` 在 `pull_request`、`push`（`main`）、`workflow_dispatch` 时运行：
+
+- Runner：`windows-latest`；Python 3.11（`actions/setup-python@v5`）
+- 依赖：`fastapi uvicorn httpx`（`selftest.py` 使用 `fastapi.testclient`，桌面端 `desktop_app.py` 的 pywebview 为懒加载，CI 无需安装）
+- 步骤：`python selftest.py`（任何断言 FAIL 时脚本以 exit code 1 退出，job 失败）
+- Job 名 / 必需检查名：`selftest`
+
+`main` 分支保护：必需状态检查 `selftest`（strict：分支需先更新到 `main` 最新才能合入）、管理员同样受约束（enforce_admins）、禁止强推、要求线性历史（仅允许 squash / rebase 合入）。
 
 ## 说明
 
