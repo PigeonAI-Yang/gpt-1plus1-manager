@@ -1,0 +1,778 @@
+#!/usr/bin/env python
+"""GPT-1Plus1-Manager 最小自测。
+
+全部在临时目录中运行：不读写真实 state.json、不触碰真实 Chrome profile、
+不触碰真实 .codex / %APPDATA%\\Codex、不拉起真实浏览器窗口、不访问真实 17890 代理。
+运行：python selftest.py
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import shutil
+import socket
+import stat
+import sys
+import tempfile
+from datetime import date
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import app as A  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+_PASS = 0
+_FAIL = 0
+_FAILED_NAMES: list[str] = []
+
+
+def check(name: str, cond: object, detail: str = "") -> bool:
+    global _PASS, _FAIL
+    if cond:
+        _PASS += 1
+        print(f"  [PASS] {name}")
+        return True
+    _FAIL += 1
+    _FAILED_NAMES.append(name)
+    print(f"  [FAIL] {name}" + (f"  -- {detail}" if detail else ""))
+    return False
+
+
+def expect_eq(name: str, got: object, want: object) -> bool:
+    return check(name, got == want, f"got={got!r}, want={want!r}")
+
+
+def section(title: str) -> None:
+    print(f"\n=== {title} ===")
+
+
+@contextlib.contextmanager
+def patched(**kw):
+    old = {k: getattr(A, k) for k in kw}
+    try:
+        for k, v in kw.items():
+            setattr(A, k, v)
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(A, k, v)
+
+
+# ---------------------------------------------------------------------
+# 1. state.json 默认初始化 / 原子读写
+# ---------------------------------------------------------------------
+def t_state(tmp: Path) -> None:
+    section("1. state.json 默认初始化 / 原子读写")
+    state_dir = tmp / "state1"
+    sf = state_dir / "state.json"
+    with patched(STATE_FILE=sf):
+        st = A.load_state()
+        check("state.json 不存在时自动创建", sf.is_file())
+        check("proxy 默认 127.0.0.1:17890", st["proxy_host"] == "127.0.0.1" and st["proxy_port"] == 17890)
+        a, b = st["slots"]["slot_a"], st["slots"]["slot_b"]
+        check(
+            "slot_a 绑定 C:\\CleanBrowser\\OpenAI_Pro_New 且 active_pro",
+            a["profile_dir"] == r"C:\CleanBrowser\OpenAI_Pro_New" and a["status"] == "active_pro" and a["label"] == "当前 Pro 主力号",
+        )
+        check(
+            "slot_a 默认日期 2026-12-28 / last_opened_at=null / open_count=0",
+            a["created_at"] == "2026-12-28" and a["pro_started_at"] == "2026-12-28" and a["last_opened_at"] is None and a["open_count"] == 0,
+        )
+        check(
+            "slot_b 默认空槽位 + OpenAI_Pro_Next",
+            b["profile_dir"] == r"C:\CleanBrowser\OpenAI_Pro_Next" and b["status"] == "empty" and b["created_at"] is None
+            and b["pro_started_at"] is None and b["label"] == "下月接班备用号" and b["open_count"] == 0,
+        )
+        expect_eq("固定只有 slot_a / slot_b 两个槽位", sorted(st["slots"].keys()), ["slot_a", "slot_b"])
+
+        st["slots"]["slot_b"]["notes"] = "原子写入测试"
+        A.save_state(st)
+        st2 = A.load_state()
+        expect_eq("保存后可重新读回", st2["slots"]["slot_b"]["notes"], "原子写入测试")
+        leftovers = [p.name for p in state_dir.iterdir() if p.name != "state.json"]
+        expect_eq("原子替换后无临时文件残留", leftovers, [])
+        raw = json.loads(sf.read_text(encoding="utf-8"))
+        expect_eq("落盘 JSON 中 slot_a.profile_dir 正确", raw["slots"]["slot_a"]["profile_dir"], r"C:\CleanBrowser\OpenAI_Pro_New")
+        A.save_state(st2)
+        expect_eq("重复保存仍无残留", [p.name for p in state_dir.iterdir()], ["state.json"])
+
+
+# ---------------------------------------------------------------------
+# 2. 天数计算
+# ---------------------------------------------------------------------
+def t_days() -> None:
+    section("2. 派生天数计算（固定 today=2026-12-29）")
+    today = date(2026, 12, 29)
+
+    def slot_a(pro, created=None):
+        s = A.default_state()["slots"]["slot_a"]
+        s["pro_started_at"] = pro
+        s["created_at"] = created
+        return s
+
+    def slot_b(created):
+        s = A.default_state()["slots"]["slot_b"]
+        s["created_at"] = created
+        return s
+
+    e = A._enrich_slot("slot_a", slot_a("2026-12-08"), today)
+    expect_eq("slot_a 2026-12-08 → elapsed_days=21", e["elapsed_days"], 21)
+    expect_eq("slot_a 满 21 天 → week4_cashout_ready=True", e["week4_cashout_ready"], True)
+    expect_eq("slot_a 满 21 天 → days_left_to_4weeks=7", e["days_left_to_4weeks"], 7)
+    expect_eq("slot_a 满 21 天 → badge 文案", e["cashout_badge"], "第 4 周：可安全出 API 赠金")
+    expect_eq("slot_a 满 21 天 → 进度 75%", e["progress_pct_4weeks"], 75.0)
+    expect_eq("slot_a 第 4 周起始日=2026-12-29", e["week4_ready_date"], "2026-12-29")
+    expect_eq("slot_a 4 周周期结束日=2027-01-05", e["cycle_end_date"], "2027-01-05")
+
+    e = A._enrich_slot("slot_a", slot_a("2026-12-09"), today)
+    expect_eq(
+        "slot_a 20 天未满 21 → ready=False 且无 badge",
+        (e["elapsed_days"], e["week4_cashout_ready"], e["cashout_badge"], e["days_left_to_4weeks"]),
+        (20, False, None, 8),
+    )
+    e = A._enrich_slot("slot_a", slot_a("2026-12-29"), today)
+    expect_eq("slot_a 当天起算 → 0 天 / 剩 28 天", (e["elapsed_days"], e["days_left_to_4weeks"], e["week4_cashout_ready"]), (0, 28, False))
+    e = A._enrich_slot("slot_a", slot_a("2026-12-01"), today)
+    expect_eq(
+        "slot_a 满 28 天 → 剩 0 天 / 进度 100 / ready",
+        (e["elapsed_days"], e["days_left_to_4weeks"], e["progress_pct_4weeks"], e["week4_cashout_ready"]),
+        (28, 0, 100.0, True),
+    )
+    e = A._enrich_slot("slot_a", slot_a("2026-11-01"), today)
+    expect_eq(
+        "slot_a 超过 28 天 → 进度封顶 100 且仍 ready",
+        (e["elapsed_days"], e["days_left_to_4weeks"], e["progress_pct_4weeks"], e["week4_cashout_ready"]),
+        (58, 0, 100.0, True),
+    )
+    e = A._enrich_slot("slot_a", slot_a(None, "2026-12-22"), today)
+    expect_eq("slot_a pro_started_at 为空时回退 created_at", (e["elapsed_days"], e["days_left_to_4weeks"]), (7, 21))
+    e = A._enrich_slot("slot_a", slot_a(None, None), today)
+    expect_eq(
+        "slot_a 无日期 → 派生值为空 / ready=False",
+        (e["elapsed_days"], e["days_left_to_4weeks"], e["week4_cashout_ready"], e["progress_pct_4weeks"], e["cashout_badge"]),
+        (None, None, False, 0.0, None),
+    )
+    e = A._enrich_slot("slot_a", slot_a("2027-01-10"), today)
+    expect_eq("slot_a 未来日期 → 夹到 0 天", e["elapsed_days"], 0)
+
+    e = A._enrich_slot("slot_b", slot_b("2026-12-15"), today)
+    expect_eq(
+        "slot_b 满 14 天 → nurture_days=14 / ready / left=0 / badge",
+        (e["nurture_days"], e["nurture_ready"], e["days_left_to_nurture"], e["nurture_badge"], e["progress_pct_nurture"]),
+        (14, True, 0, "已养满：可随时接班", 100.0),
+    )
+    e = A._enrich_slot("slot_b", slot_b("2026-12-16"), today)
+    expect_eq(
+        "slot_b 13 天 → 未满，差 1 天，无 badge",
+        (e["nurture_days"], e["nurture_ready"], e["days_left_to_nurture"], e["nurture_badge"]),
+        (13, False, 1, None),
+    )
+    e = A._enrich_slot("slot_b", slot_b("2026-12-29"), today)
+    expect_eq("slot_b 当天创建 → 0 天", (e["nurture_days"], e["nurture_ready"], e["days_left_to_nurture"], e["progress_pct_nurture"]), (0, False, 14, 0.0))
+    e = A._enrich_slot("slot_b", slot_b(None), today)
+    expect_eq(
+        "slot_b 无日期 → 空值 / False",
+        (e["nurture_days"], e["nurture_ready"], e["days_left_to_nurture"], e["progress_pct_nurture"], e["nurture_badge"]),
+        (None, False, None, 0.0, None),
+    )
+
+    e = A._enrich_slot("slot_a", slot_a("2026-12-28"), date.today())
+    expect_eq("默认 state（pro_started_at=2026-12-28）按真实今天计算", e["elapsed_days"], max(0, (date.today() - date(2026, 12, 28)).days))
+
+
+# ---------------------------------------------------------------------
+# 3. 白名单与路径规范化校验
+# ---------------------------------------------------------------------
+def t_whitelist(tmp: Path) -> None:
+    section("3. Codex 白名单与路径规范化校验")
+    root = tmp / "wl" / "codex_home"
+    appdir = tmp / "wl" / "Roaming_Codex"
+    targets = A.build_clean_targets(str(root), str(appdir))
+    expect_eq("白名单固定 14 项", len(targets), 14)
+    expect_eq("文件项 11 个", len(A.CODEX_FILE_NAMES), 11)
+    expect_eq("目录项 2 个 + web 目录 1 个", len(A.CODEX_DIR_NAMES), 2)
+    expected_names = [
+        ".credentials.json", ".cockpit_codex_auth.json", ".cockpit_codex_auth.json.bak",
+        "auth.json.bak", "auth.json.lock", "auth.lock", "cap_sid", "installation_id",
+        ".codex-global-state.json", ".codex-global-state.json.bak", ".codex-global-state.json.bak.bak",
+        "secrets", ".sandbox-secrets", "web",
+    ]
+    expect_eq("白名单条目与规格逐项一致", [t["name"] for t in targets], expected_names)
+    expect_eq("web 目标 = <APPDATA>\\Codex\\web", os.path.normcase(targets[-1]["path"]), os.path.normcase(os.path.join(str(appdir), "web")))
+    check("前 13 项均为 .codex 根的直接子项", all(os.path.dirname(t["path"]) == str(root) for t in targets[:13]))
+    check(
+        "没有任何目标等于 .codex 根或 APPDATA\\Codex 根",
+        all(os.path.normcase(t["path"]) not in (os.path.normcase(str(root)), os.path.normcase(str(appdir))) for t in targets),
+    )
+    check("保护名单不出现在白名单中", not (set(t["name"] for t in targets) & set(A.CODEX_PROTECTED_NAMES)))
+
+    bad_names = ["../evil", "..\\evil", "a/b", "a\\b", "", ".", "..", "C:\\evil", "installation_id/..", "secrets/../config.toml"]
+    for bad in bad_names:
+        raised = False
+        try:
+            A._safe_child(str(root), bad)
+        except ValueError:
+            raised = True
+        check(f"_safe_child 拒绝非法条目 {bad!r}", raised)
+
+    good = A._safe_child(str(root), "installation_id")
+    expect_eq("_safe_child 合法条目规范化正确", os.path.normcase(good), os.path.normcase(os.path.join(str(root), "installation_id")))
+
+
+# ---------------------------------------------------------------------
+# 4. Codex 精准清理（临时目录）
+# ---------------------------------------------------------------------
+PROTECTED_DIR_FILES = [("worktrees", "w.txt"), ("skills", "skill.md"), ("agents", "agent.md"), ("projects", "p.txt"), ("memories", "m.txt"), ("sessions", "sess.jsonl")]
+
+
+def build_fake_codex(base: Path) -> tuple[Path, Path, dict[str, str]]:
+    root = base / "fake_codex_home"
+    appdir = base / "fake_Roaming_Codex"
+    root.mkdir(parents=True)
+    appdir.mkdir(parents=True)
+    for name in A.CODEX_FILE_NAMES:
+        text = "0123456789abcdefghijklmnopqrstuvwxyz" if name == "installation_id" else "content-" + name
+        (root / name).write_text(text, encoding="utf-8")
+    for name in A.CODEX_DIR_NAMES:
+        (root / name).mkdir()
+        (root / name / "inner.txt").write_text("inner", encoding="utf-8")
+    (root / "secrets" / "ro.txt").write_text("readonly", encoding="utf-8")
+    os.chmod(root / "secrets" / "ro.txt", stat.S_IREAD)
+    (appdir / "web").mkdir()
+    (appdir / "web" / "cache.bin").write_text("cache", encoding="utf-8")
+
+    protected = {
+        "config.toml": "model = 'gpt-5'\n",
+        ".env": "SECRET=keep\n",
+        "auth.json": "{\"not\": \"whitelisted\"}",
+        ".codex-global-state.json.tmp-123": "tmp-decoy",
+        "..codex-global-state.json.bak.tmp-456": "tmp-decoy2",
+        "config.toml.bak": "backup-keep",
+        "memories_1.sqlite": "sqlite-keep",
+        "state.sqlite": "sqlite-keep2",
+    }
+    for name, text in protected.items():
+        (root / name).write_text(text, encoding="utf-8")
+    for d, f in PROTECTED_DIR_FILES:
+        (root / d).mkdir()
+        (root / d / f).write_text("keep-" + d, encoding="utf-8")
+    (root / "sessions" / "installation_id").write_text("nested-decoy", encoding="utf-8")
+    (appdir / "other.json").write_text("{\"other\": true}", encoding="utf-8")
+    return root, appdir, protected
+
+
+def _assert_protected_intact(root: Path, appdir: Path, protected: dict[str, str], tag: str) -> None:
+    ok = all((root / name).exists() and (root / name).read_text(encoding="utf-8") == text for name, text in protected.items())
+    check(f"{tag}：保护文件（config.toml/.env/*.sqlite/近似名干扰项等）内容完好", ok)
+    ok_dirs = all((root / d / f).exists() for d, f in PROTECTED_DIR_FILES)
+    check(f"{tag}：保护目录（worktrees/skills/agents/projects/memories/sessions）完好", ok_dirs)
+    check(
+        f"{tag}：sessions 内同名嵌套文件 installation_id 未被触碰",
+        (root / "sessions" / "installation_id").read_text(encoding="utf-8") == "nested-decoy",
+    )
+    check(f"{tag}：%APPDATA%\\Codex 下非 web 文件未被触碰", (appdir / "other.json").exists())
+
+
+def t_codex_clean(tmp: Path) -> None:
+    section("4. Codex 白名单清理逻辑（临时目录：preview / delete / 二次执行 / junction）")
+    root, appdir, protected = build_fake_codex(tmp / "clean1")
+
+    dry = A.clean_codex(dry_run=True, codex_root=str(root), codex_app_dir=str(appdir))
+    names = [i["name"] for i in dry["items"]]
+    expect_eq("dry_run：列出全部 14 项存在的白名单条目", dry["count"], 14)
+    expect_eq("dry_run：条目名与白名单一致", sorted(names), sorted(list(A.CODEX_FILE_NAMES) + list(A.CODEX_DIR_NAMES) + ["web"]))
+    by_name = {i["name"]: i for i in dry["items"]}
+    check("dry_run：installation_id 为文件且 size=36", by_name["installation_id"]["is_dir"] is False and by_name["installation_id"]["type"] == "file" and by_name["installation_id"]["size"] == 36)
+    check("dry_run：secrets 为目录且 size=None", by_name["secrets"]["is_dir"] is True and by_name["secrets"]["type"] == "dir" and by_name["secrets"]["size"] is None)
+    check("dry_run：web 为目录", by_name["web"]["is_dir"] is True and os.path.normcase(by_name["web"]["path"]) == os.path.normcase(str(appdir / "web")))
+    check("dry_run：保护文件/近似名干扰项不出现在清单", not (set(names) & (set(A.CODEX_PROTECTED_NAMES) | {"auth.json", ".codex-global-state.json.tmp-123", "..codex-global-state.json.bak.tmp-456", "config.toml.bak", "memories_1.sqlite", "state.sqlite"})))
+    check("dry_run：未删除任何文件", (root / "installation_id").exists() and (root / "secrets").is_dir() and (appdir / "web").is_dir())
+
+    res = A.clean_codex(dry_run=False, codex_root=str(root), codex_app_dir=str(appdir))
+    check("真实删除：ok=True / deleted=14 / absent=0 / failed=0", res["ok"] is True and res["deleted"] == 14 and res["absent"] == 0 and res["failed"] == 0, str({k: res.get(k) for k in ("ok", "deleted", "absent", "failed")}))
+    statuses = {r["name"]: r["status"] for r in res["results"]}
+    check("真实删除：14 项逐项核验均为 deleted", len(statuses) == 14 and all(v == "deleted" for v in statuses.values()), str(statuses))
+    gone = all(not os.path.lexists(str(root / n)) for n in list(A.CODEX_FILE_NAMES) + list(A.CODEX_DIR_NAMES)) and not os.path.lexists(str(appdir / "web"))
+    check("真实删除：白名单 14 项全部消失（含只读文件 secrets/ro.txt）", gone)
+    check("真实删除：.codex 根与 %APPDATA%\\Codex 目录本身保留", root.is_dir() and appdir.is_dir())
+    _assert_protected_intact(root, appdir, protected, "真实删除后")
+
+    res2 = A.clean_codex(dry_run=False, codex_root=str(root), codex_app_dir=str(appdir))
+    check("第二次执行：ok=True / deleted=0 / absent=14 / failed=0", res2["ok"] is True and res2["deleted"] == 0 and res2["absent"] == 14 and res2["failed"] == 0)
+    check("第二次执行：逐项状态均为 absent", all(r["status"] == "absent" for r in res2["results"]))
+
+    # 只重建 2 项，dry_run 只列存在的
+    (root / "installation_id").write_text("reborn", encoding="utf-8")
+    (root / "secrets").mkdir()
+    dry2 = A.clean_codex(dry_run=True, codex_root=str(root), codex_app_dir=str(appdir))
+    expect_eq("只列当前存在的白名单项（installation_id + secrets）", sorted(i["name"] for i in dry2["items"]), ["installation_id", "secrets"])
+
+    # junction 安全：secrets 是指向外部目录的联接点时，只删联接点本身，不删目标内容
+    victim = tmp / "clean1" / "victim_dir"
+    victim.mkdir()
+    (victim / "victim.txt").write_text("must-survive", encoding="utf-8")
+    try:
+        import _winapi  # type: ignore
+
+        (root / "secrets").rmdir()  # 清掉上面 dry-run 测试重建的空目录，改为联接点
+        _winapi.CreateJunction(str(victim), str(root / "secrets"))
+        is_junc = A._entry_kind(str(root / "secrets")) == "junction"
+        check("junction 被识别为 junction 类型", is_junc)
+        res3 = A.clean_codex(dry_run=False, codex_root=str(root), codex_app_dir=str(appdir))
+        by_name3 = {r["name"]: r for r in res3["results"]}
+        check("junction(secrets) 被删除且核验 deleted", by_name3["secrets"]["status"] == "deleted" and not os.path.lexists(str(root / "secrets")))
+        check("junction 指向的外部目录内容完好（未被跟随删除）", (victim / "victim.txt").read_text(encoding="utf-8") == "must-survive")
+        check("同轮重生的 installation_id 也被删除", not (root / "installation_id").exists() and res3["deleted"] == 2 and res3["failed"] == 0)
+    except ImportError:
+        print("  [SKIP] 非 Windows，跳过 junction 测试")
+
+
+# ---------------------------------------------------------------------
+# 5. 进程占用匹配边界
+# ---------------------------------------------------------------------
+def t_process_match() -> None:
+    section("5. Chrome 进程占用匹配边界")
+    procs = [
+        (101, '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="C:\\CleanBrowser\\OpenAI_Pro_New" https://chatgpt.com'),
+        (102, '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --type=renderer --user-data-dir="C:\\CleanBrowser\\OpenAI_Pro_New2"'),
+        (103, "msedge.exe --user-data-dir=C:/CleanBrowser/OpenAI_Pro_New/Default"),
+        (104, "chrome.exe --user-data-dir=C:\\CleanBrowser\\Other"),
+        (105, ""),
+    ]
+    hits = A.find_processes_using_path(r"C:\CleanBrowser\OpenAI_Pro_New", provider=lambda: procs)
+    expect_eq("只命中真正使用该目录的 PID（不误配 OpenAI_Pro_New2 / Other）", sorted(h["pid"] for h in hits), [101, 103])
+    expect_eq("空路径不命中", A.find_processes_using_path("", provider=lambda: procs), [])
+    hits2 = A.find_processes_using_path(r"C:\CleanBrowser\OpenAI_Pro_New", provider=lambda: [(9, "chrome.exe --user-data-dir=C:\\CleanBrowser\\OpenAI_Pro_New\\")])
+    expect_eq("目录尾部带反斜杠也算占用", [h["pid"] for h in hits2], [9])
+
+
+# ---------------------------------------------------------------------
+# 6. update API
+# ---------------------------------------------------------------------
+def t_update_api(tmp: Path) -> None:
+    section("6. POST /api/slot/{slot_id}/update（TestClient + 临时 state）")
+    base = tmp / "api_update"
+    base.mkdir(parents=True)
+    sf = base / "state.json"
+    probe_calls: list[tuple[str, int]] = []
+    fake_probe = lambda h, p, timeout=1.0: (probe_calls.append((h, p)) or True)  # noqa: E731
+    with patched(STATE_FILE=sf, CODEX_ROOT=tmp / "no_codex", CODEX_ROAMING_DIR=tmp / "no_appdata", probe_tcp=fake_probe):
+        with TestClient(A.app) as client:
+            r = client.get("/api/status")
+            j = r.json()
+            expect_eq("GET /api/status → 200", r.status_code, 200)
+            check("status 含实时探测字段 proxy_alive / chrome_path / codex_residue_files", j["proxy_alive"] is True and isinstance(j["chrome_path"], str) and j["codex_residue_files"] == [])
+            expect_eq("status 探测使用 proxy_host:proxy_port (127.0.0.1:17890)", probe_calls[-1], ("127.0.0.1", 17890))
+            expect_eq("status 中 slot_a.elapsed_days 按今天-2026-12-28 计算", j["slots"]["slot_a"]["elapsed_days"], max(0, (date.today() - date(2026, 12, 28)).days))
+            check("status 中 slot_b 空槽派生值为 None/False", j["slots"]["slot_b"]["nurture_days"] is None and j["slots"]["slot_b"]["nurture_ready"] is False)
+
+            r = client.post("/api/slot/slot_b/update", json={"label": "十一月备用号", "status": "nurturing", "created_at": "2026-12-20", "pro_started_at": None, "notes": "已注册，等待养号"})
+            j2 = r.json()
+            expect_eq("slot_b update → 200", r.status_code, 200)
+            check("update 返回 ok + updated_fields", j2.get("ok") is True and set(j2.get("updated_fields", [])) == {"label", "status", "created_at", "pro_started_at", "notes"})
+            check("slot_b 字段已按 body 更新", j2["slot"]["label"] == "十一月备用号" and j2["slot"]["status"] == "nurturing" and j2["slot"]["created_at"] == "2026-12-20" and j2["slot"]["notes"] == "已注册，等待养号")
+            expect_eq("update 返回带派生字段 nurture_days", j2["slot"]["nurture_days"], max(0, (date.today() - date(2026, 12, 20)).days))
+
+            r = client.post("/api/slot/slot_b/update", json={"notes": "只改备注"})
+            j3 = r.json()
+            check("只传 notes 时其它字段保持不变", r.status_code == 200 and j3["slot"]["notes"] == "只改备注" and j3["slot"]["label"] == "十一月备用号" and j3["slot"]["created_at"] == "2026-12-20")
+            disk = json.loads(sf.read_text(encoding="utf-8"))
+            check("update 已原子落盘到 state.json", disk["slots"]["slot_b"]["label"] == "十一月备用号" and disk["slots"]["slot_a"]["profile_dir"] == r"C:\CleanBrowser\OpenAI_Pro_New")
+            check("slot_a 未被误改", disk["slots"]["slot_a"]["open_count"] == 0 and disk["slots"]["slot_a"]["label"] == "当前 Pro 主力号")
+
+            cases = [
+                ("/api/slot/slot_c/update", {"label": "x"}, 404, "未知 slot_id → 404"),
+                ("/api/slot/slot_b/update", {"status": "weird"}, 400, "非法 status → 400"),
+                ("/api/slot/slot_b/update", {"created_at": "2026/12/20"}, 400, "非法日期格式 → 400"),
+                ("/api/slot/slot_b/update", {"created_at": "2026-02-30"}, 400, "不存在的日期 → 400"),
+                ("/api/slot/slot_a/update", {"profile_dir": "C:\\Windows"}, 400, "试图修改 profile_dir → 400"),
+                ("/api/slot/slot_a/update", {"label": "   "}, 400, "空白 label → 400"),
+                ("/api/slot/slot_a/update", {"notes": 123}, 400, "非字符串 notes → 400"),
+            ]
+            for url, body, code, name in cases:
+                rr = client.post(url, json=body)
+                check(name, rr.status_code == code and rr.json().get("ok") is False, f"status={rr.status_code} body={rr.text[:140]}")
+            disk2 = json.loads(sf.read_text(encoding="utf-8"))
+            check("非法请求未改坏 state.json", disk2["slots"]["slot_a"]["profile_dir"] == r"C:\CleanBrowser\OpenAI_Pro_New" and disk2["slots"]["slot_b"]["label"] == "十一月备用号")
+
+            r = client.post("/api/slot/slot_b/update", json={"created_at": None, "status": "empty", "notes": ""})
+            j4 = r.json()
+            check("created_at=null 可清空并回到空槽", r.status_code == 200 and j4["slot"]["created_at"] is None and j4["slot"]["nurture_days"] is None and j4["slot"]["status"] == "empty")
+
+
+# ---------------------------------------------------------------------
+# 7. launch API（模拟）
+# ---------------------------------------------------------------------
+def t_launch_api(tmp: Path) -> None:
+    section("7. POST /api/slot/{slot_id}/launch（模拟启动器，不开真实窗口）")
+    base = tmp / "api_launch"
+    base.mkdir(parents=True)
+    sf = base / "state.json"
+    profile_b = base / "profiles" / "slot_b_new"
+    launched: list[list[str]] = []
+
+    class FakeProc:
+        pid = 4321
+
+    def fake_launcher(cmd):
+        launched.append(list(cmd))
+        return FakeProc()
+
+    with patched(STATE_FILE=sf, CODEX_ROOT=base / "no_codex", CODEX_ROAMING_DIR=base / "no_appdata"):
+        with TestClient(A.app) as client:
+            st = A.load_state()
+            st["slots"]["slot_b"]["profile_dir"] = str(profile_b)
+            A.save_state(st)
+
+            with patched(probe_tcp=lambda h, p, timeout=1.0: False, LAUNCHER=fake_launcher):
+                r = client.post("/api/slot/slot_b/launch")
+                body = r.json()
+                expect_eq("代理不通 → HTTP 409", r.status_code, 409)
+                expect_eq("代理不通 → 精确错误文案", body.get("error"), "代理 127.0.0.1:17890 未运行，已阻止启动以防直连泄露 IP")
+                check("代理不通 → 未调用启动器、未建目录、open_count 不变", launched == [] and not profile_b.exists() and A.load_state()["slots"]["slot_b"]["open_count"] == 0)
+
+            with patched(probe_tcp=lambda h, p, timeout=1.0: True, LAUNCHER=fake_launcher):
+                r = client.post("/api/slot/slot_b/launch")
+                body = r.json()
+                expect_eq("代理通 → HTTP 200", r.status_code, 200)
+                check("launch 返回 ok / pid / command", body.get("ok") is True and body.get("pid") == 4321 and isinstance(body.get("command"), list))
+                cmd = launched[-1] if launched else []
+                chrome_path, _src = A.detect_browser()
+                expect_eq("启动器只被调用一次", len(launched), 1)
+                expect_eq("命令第 0 项为探测到的 Chrome 路径", cmd[0] if cmd else None, chrome_path)
+                check("包含 --user-data-dir=<profile_dir>", f"--user-data-dir={profile_b}" in cmd)
+                check("包含 --no-first-run", "--no-first-run" in cmd)
+                check("包含 --no-default-browser-check", "--no-default-browser-check" in cmd)
+                check("包含 --force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in cmd)
+                expect_eq("最后一项为 https://chatgpt.com", cmd[-1] if cmd else None, "https://chatgpt.com")
+                expect_eq("profile_dir 不存在时自动创建", profile_b.is_dir(), True)
+                slot = A.load_state()["slots"]["slot_b"]
+                ts = slot["last_opened_at"]
+                check("last_opened_at 已写入（ISO 本地时间 YYYY-MM-DDTHH:MM:SS）", isinstance(ts, str) and len(ts) == 19 and ts[4] == "-" and ts[10] == "T" and ts[13] == ":", str(ts))
+                expect_eq("open_count 0 → 1", slot["open_count"], 1)
+                r2 = client.post("/api/slot/slot_b/launch")
+                expect_eq("再次 launch → 200 且 open_count=2", (r2.status_code, A.load_state()["slots"]["slot_b"]["open_count"]), (200, 2))
+                check("slot_a 完全未受影响", len(launched) == 2 and A.load_state()["slots"]["slot_a"]["open_count"] == 0)
+                r3 = client.post("/api/slot/slot_zzz/launch")
+                expect_eq("未知槽位 launch → 404", r3.status_code, 404)
+
+    cmd = A.build_launch_command(r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\CleanBrowser\OpenAI_Pro_Next")
+    expect_eq(
+        "build_launch_command 完整参数顺序",
+        cmd,
+        [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"--user-data-dir=C:\CleanBrowser\OpenAI_Pro_Next",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "https://chatgpt.com",
+        ],
+    )
+    fake_edge = base / "msedge.exe"
+    fake_edge.write_text("stub", encoding="utf-8")
+    with patched(CHROME_CANDIDATES=(str(base / "missing_chrome.exe"),), EDGE_CANDIDATES=(str(fake_edge),)):
+        expect_eq("Chrome 不存在时回退 Edge", A.detect_browser(), (str(fake_edge), "edge"))
+    expect_eq("本机实际探测到 Chrome", A.detect_browser(), (r"C:\Program Files\Google\Chrome\Application\chrome.exe", "chrome"))
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    expect_eq("probe_tcp 对监听中的端口返回 True", A.probe_tcp("127.0.0.1", port), True)
+    srv.close()
+    expect_eq("probe_tcp 对已关闭端口返回 False", A.probe_tcp("127.0.0.1", port), False)
+
+
+# ---------------------------------------------------------------------
+# 8. retire-and-promote
+# ---------------------------------------------------------------------
+def build_retire_env(base: Path, name: str) -> dict[str, Path]:
+    root = base / name
+    cb = root / "CleanBrowser"
+    a_dir = cb / "OpenAI_Pro_New"
+    b_dir = cb / "OpenAI_Pro_Next"
+    (a_dir / "Default").mkdir(parents=True)
+    (a_dir / "Default" / "Cookies").write_text("a-cookie", encoding="utf-8")
+    (a_dir / "Local State").write_text("{}", encoding="utf-8")
+    b_dir.mkdir(parents=True)
+    (b_dir / "keep.txt").write_text("slot-b-profile-keep", encoding="utf-8")
+    codex = root / "codex_home"
+    appdir = root / "Roaming_Codex"
+    codex.mkdir(parents=True)
+    appdir.mkdir(parents=True)
+    (codex / "installation_id").write_text("11111111-2222-3333-4444-555555555555", encoding="utf-8")
+    (codex / ".credentials.json").write_text("{\"token\":\"x\"}", encoding="utf-8")
+    (codex / "secrets").mkdir()
+    (codex / "secrets" / "s.txt").write_text("secret", encoding="utf-8")
+    (codex / "config.toml").write_text("model = 'x'", encoding="utf-8")
+    (codex / "sessions").mkdir()
+    (codex / "sessions" / "s.jsonl").write_text("{}", encoding="utf-8")
+    (codex / "skills").mkdir()
+    (codex / "skills" / "k.md").write_text("k", encoding="utf-8")
+    (codex / "state.sqlite").write_text("db", encoding="utf-8")
+    (appdir / "web").mkdir()
+    (appdir / "web" / "cache.bin").write_text("c", encoding="utf-8")
+    (appdir / "other.json").write_text("{}", encoding="utf-8")
+    return {"cb": cb, "a_dir": a_dir, "b_dir": b_dir, "codex": codex, "appdir": appdir, "state_file": root / "state.json"}
+
+
+def seed_retire_state(env: dict[str, Path], slot_b_mode: str = "ready") -> None:
+    st = A.default_state()
+    st["slots"]["slot_a"].update({"profile_dir": str(env["a_dir"]), "open_count": 5, "last_opened_at": "2026-12-20T09:00:00"})
+    if slot_b_mode == "ready":
+        st["slots"]["slot_b"].update({
+            "label": "下月备用号", "profile_dir": str(env["b_dir"]), "status": "nurturing",
+            "created_at": "2026-12-20", "notes": "备胎", "open_count": 3, "last_opened_at": "2026-12-25T10:00:00",
+        })
+    elif slot_b_mode == "empty":
+        st["slots"]["slot_b"].update({"profile_dir": str(env["b_dir"]), "status": "empty"})
+    A.save_state(st)
+
+
+def t_retire_guards(tmp: Path) -> None:
+    section("8a. retire-and-promote：confirm 校验 / 占用拦截 / 删除路径安全护栏")
+    env = build_retire_env(tmp, "retire_guards")
+    with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=lambda: []):
+        with TestClient(A.app) as client:
+            seed_retire_state(env, "ready")
+            r = client.post("/api/slot/retire-and-promote")
+            check("缺少 confirm → 400", r.status_code == 400 and r.json().get("ok") is False, r.text[:140])
+            r = client.post("/api/slot/retire-and-promote", json={"confirm": "true"})
+            check("confirm 为字符串 'true' → 400（必须是布尔 true）", r.status_code == 400)
+            r = client.post("/api/slot/retire-and-promote", json={"confirm": 1})
+            check("confirm 为数字 1 → 400", r.status_code == 400)
+            r = client.post("/api/slot/retire-and-promote", json={"confirm": False})
+            check("confirm=false → 400", r.status_code == 400)
+            check("未确认时任何文件都未删除", env["a_dir"].is_dir() and (env["codex"] / "installation_id").exists() and (env["appdir"] / "web").is_dir())
+
+            busy_cmd = f'"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="{env["a_dir"]}" https://chatgpt.com'
+            with patched(PROCESS_PROVIDER=lambda: [(777, busy_cmd)]):
+                r = client.post("/api/slot/retire-and-promote", json={"confirm": True})
+                j = r.json()
+                expect_eq("Chrome 占用 profile → HTTP 409", r.status_code, 409)
+                expect_eq("占用错误文案 = 请先关闭该窗口", j.get("error"), "请先关闭该窗口")
+                check("占用时 steps 最后一项为 check_profile_in_use 失败", j["steps"][-1]["step"] == "check_profile_in_use" and j["steps"][-1]["ok"] is False)
+                st_after = A.load_state()
+                check(
+                    "占用时未删目录 / 未清理 Codex / 未改槽位",
+                    env["a_dir"].is_dir() and (env["codex"] / "installation_id").exists() and (env["codex"] / "config.toml").exists()
+                    and st_after["slots"]["slot_a"]["profile_dir"] == str(env["a_dir"]) and st_after["slots"]["slot_b"]["created_at"] == "2026-12-20",
+                )
+
+            st = A.load_state()
+            for bad_dir, label in [(str(env["cb"]), "C:\\...\\CleanBrowser 根"), (str(env["b_dir"]), "与 slot_b 相同的目录"), ("", "空字符串"), ("relative\\path", "相对路径")]:
+                st["slots"]["slot_a"]["profile_dir"] = bad_dir
+                A.save_state(st)
+                r = client.post("/api/slot/retire-and-promote", json={"confirm": True})
+                check(f"安全护栏拒绝删除 {label} → 400", r.status_code == 400 and r.json().get("ok") is False, f"status={r.status_code} body={r.text[:160]}")
+            check("护栏拦截后目录均完好", env["a_dir"].is_dir() and env["b_dir"].is_dir() and (env["cb"] / "OpenAI_Pro_New" / "Default" / "Cookies").exists())
+
+
+def t_retire_happy(tmp: Path) -> None:
+    section("8b. retire-and-promote：完整成功路径（临时目录 + 模拟进程检查）")
+    env = build_retire_env(tmp, "retire_happy")
+    today = date.today()
+    decoys = [
+        (556, f'chrome.exe --user-data-dir="{env["a_dir"]}2" https://chatgpt.com'),
+        (557, 'chrome.exe --user-data-dir="C:\\CleanBrowser\\SomeOther"'),
+    ]
+    with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=lambda: decoys):
+        with TestClient(A.app) as client:
+            seed_retire_state(env, "ready")
+            r = client.post("/api/slot/retire-and-promote", json={"confirm": True})
+            j = r.json()
+            expect_eq("成功路径 → HTTP 200", r.status_code, 200)
+            steps = j.get("steps", [])
+            check(
+                "返回 ok=True 且 5 个步骤按序全部成功",
+                j.get("ok") is True
+                and [s["step"] for s in steps] == ["validate_slot_a_profile", "check_profile_in_use", "delete_slot_a_profile", "codex_clean", "promote_slot_b"]
+                and all(s["ok"] for s in steps),
+                json.dumps(steps, ensure_ascii=False)[:400],
+            )
+            check("前缀相似的 OpenAI_Pro_New2 进程不误判占用，slot_a 目录已整目录删除", not env["a_dir"].exists())
+            check("slot_b 原目录保留（整体提升，不移动不删除）", (env["b_dir"] / "keep.txt").read_text(encoding="utf-8") == "slot-b-profile-keep")
+            check(
+                "Codex 白名单已清理（installation_id / .credentials.json / secrets / web）",
+                not (env["codex"] / "installation_id").exists() and not (env["codex"] / ".credentials.json").exists()
+                and not (env["codex"] / "secrets").exists() and not (env["appdir"] / "web").exists(),
+            )
+            check(
+                "Codex 保护文件/目录完好（config.toml / sessions / skills / state.sqlite / other.json）",
+                (env["codex"] / "config.toml").exists() and (env["codex"] / "sessions" / "s.jsonl").exists()
+                and (env["codex"] / "skills" / "k.md").exists() and (env["codex"] / "state.sqlite").exists() and (env["appdir"] / "other.json").exists(),
+            )
+            clean_step = steps[3]
+            check(
+                "codex_clean 步骤含逐项结果：14 项核验，deleted=4, failed=0",
+                len(clean_step["result"]["results"]) == 14 and clean_step["result"]["deleted"] == 4 and clean_step["result"]["failed"] == 0 and clean_step["result"]["absent"] == 10,
+                str({k: clean_step["result"].get(k) for k in ("deleted", "absent", "failed")}),
+            )
+            st = json.loads(env["state_file"].read_text(encoding="utf-8"))
+            a, b = st["slots"]["slot_a"], st["slots"]["slot_b"]
+            check(
+                "slot_a 已扶正：配置整体来自 slot_b（label/目录/created_at/notes/次数/上次打开）",
+                a["label"] == "下月备用号" and a["profile_dir"] == str(env["b_dir"]) and a["created_at"] == "2026-12-20"
+                and a["notes"] == "备胎" and a["open_count"] == 3 and a["last_opened_at"] == "2026-12-25T10:00:00",
+            )
+            check("slot_a：status=active_pro 且 pro_started_at=今天", a["status"] == "active_pro" and a["pro_started_at"] == today.isoformat())
+            want_b_dir = str(env["cb"] / f"OpenAI_Pro_Slot_{today.strftime('%Y%m%d')}")
+            check(
+                "slot_b 重置：空槽 + 新干净目录名 + 计数/日期/备注清零",
+                b["label"] == "下月接班备用号" and b["status"] == "empty" and b["profile_dir"] == want_b_dir
+                and b["created_at"] is None and b["pro_started_at"] is None and b["last_opened_at"] is None
+                and b["open_count"] == 0 and b["notes"] == "",
+                json.dumps(b, ensure_ascii=False),
+            )
+            check("新 slot_b 目录尚未创建（留待下次 launch 时创建）", not os.path.exists(want_b_dir))
+            check("state.json 原子写入无临时文件残留", [p.name for p in env["state_file"].parent.iterdir() if p.name.startswith(".state.")] == [])
+
+            sj = client.get("/api/status").json()
+            check("扶正后 status：slot_a.elapsed_days=0 且未到第 4 周", sj["slots"]["slot_a"]["elapsed_days"] == 0 and sj["slots"]["slot_a"]["week4_cashout_ready"] is False)
+            check("扶正后 status：slot_a.profile_exists=True（原 slot_b 目录）", sj["slots"]["slot_a"]["profile_exists"] is True and sj["slots"]["slot_a"]["profile_dir"] == str(env["b_dir"]))
+            check("扶正后 status：slot_b 空槽且无 Codex 残留", sj["slots"]["slot_b"]["nurture_days"] is None and sj["codex_residue_files"] == [])
+
+            (env["cb"] / f"OpenAI_Pro_Slot_{today.strftime('%Y%m%d')}").mkdir()
+            got = A._next_clean_profile_dir(today, taken=[str(env["b_dir"])])
+            expect_eq("同名新目录已存在时自动加 _2 后缀", os.path.basename(got), f"OpenAI_Pro_Slot_{today.strftime('%Y%m%d')}_2")
+
+
+def t_retire_empty_b(tmp: Path) -> None:
+    section("8c. retire-and-promote：slot_b 为空时仅退役 slot_a")
+    env = build_retire_env(tmp, "retire_empty_b")
+    with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=lambda: []):
+        with TestClient(A.app) as client:
+            seed_retire_state(env, "empty")
+            r = client.post("/api/slot/retire-and-promote", json={"confirm": True})
+            j = r.json()
+            expect_eq("slot_b 为空 → HTTP 200", r.status_code, 200)
+            last = j["steps"][-1]
+            check("promote 步骤 ok=True 但 promoted=False", last["step"] == "promote_slot_b" and last["ok"] is True and last.get("promoted") is False)
+            check("slot_a 目录已删除、Codex 已清理、保护文件完好", not env["a_dir"].exists() and not (env["codex"] / "installation_id").exists() and (env["codex"] / "config.toml").exists())
+            st = A.load_state()
+            a, b = st["slots"]["slot_a"], st["slots"]["slot_b"]
+            check("slot_a 标记 retired 且 pro_started_at 清空", a["status"] == "retired" and a["pro_started_at"] is None)
+            check("slot_b 保持空槽不变（不重置目录）", b["status"] == "empty" and b["profile_dir"] == str(env["b_dir"]) and b["created_at"] is None and (env["b_dir"] / "keep.txt").exists())
+
+
+def t_retire_clean_failure(tmp: Path) -> None:
+    section("8d. retire-and-promote：Codex 清理失败时中止扶正")
+    env = build_retire_env(tmp, "retire_clean_fail")
+    lock_path = env["codex"] / ".credentials.json"
+    with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=lambda: []):
+        with TestClient(A.app) as client:
+            seed_retire_state(env, "ready")
+            lock = open(lock_path, "rb")
+            try:
+                r = client.post("/api/slot/retire-and-promote", json={"confirm": True})
+                j = r.json()
+            finally:
+                lock.close()
+            expect_eq("清理失败 → HTTP 500", r.status_code, 500)
+            check("错误信息说明已中止扶正", "已中止扶正" in (j.get("error") or ""), str(j.get("error")))
+            steps = j.get("steps", [])
+            check(
+                "步骤：删除成功 → codex_clean 失败 → 不执行 promote",
+                [s["step"] for s in steps] == ["validate_slot_a_profile", "check_profile_in_use", "delete_slot_a_profile", "codex_clean"]
+                and steps[2]["ok"] is True and steps[3]["ok"] is False,
+                str([s["step"] for s in steps]),
+            )
+            failed_items = [x for x in steps[3]["result"]["results"] if x["status"] == "failed"]
+            check(
+                "失败项指向被占用的 .credentials.json 且带原因",
+                len(failed_items) == 1 and failed_items[0]["path"] == str(lock_path) and bool(failed_items[0]["reason"]),
+                str(failed_items)[:200],
+            )
+            st = A.load_state()
+            a, b = st["slots"]["slot_a"], st["slots"]["slot_b"]
+            check(
+                "slot_b 未被扶正也未被重置",
+                b["status"] == "nurturing" and b["profile_dir"] == str(env["b_dir"]) and b["created_at"] == "2026-12-20"
+                and (env["b_dir"] / "keep.txt").exists(),
+            )
+            check("slot_a 标记 retired 避免半成品 active 状态", a["status"] == "retired" and a["pro_started_at"] is None and a["profile_dir"] == str(env["a_dir"]) and not env["a_dir"].exists())
+            check("未加锁的白名单项仍已清理，保护文件完好", not (env["codex"] / "installation_id").exists() and lock_path.exists() and (env["codex"] / "config.toml").exists())
+
+
+# ---------------------------------------------------------------------
+# 9. 前端托管 + /api/codex/clean 接口（临时目录）
+# ---------------------------------------------------------------------
+def t_api_misc(tmp: Path) -> None:
+    section("9. 前端托管 + POST /api/codex/clean 接口（临时目录）")
+    env = build_retire_env(tmp, "api_misc")
+    with patched(STATE_FILE=env["state_file"], CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], CLEAN_BROWSER_DIR=str(env["cb"]), probe_tcp=lambda h, p, timeout=1.0: True):
+        with TestClient(A.app) as client:
+            r = client.get("/")
+            expect_eq("GET / → 200", r.status_code, 200)
+            check("GET / 返回同源单文件 index.html 内容", "GPT-1Plus1-Manager" in r.text and "/api/status" in r.text and "modalRetire" in r.text)
+            expect_eq("GET /favicon.ico → 204", client.get("/favicon.ico").status_code, 204)
+
+            r = client.post("/api/codex/clean", json={"dry_run": True})
+            j = r.json()
+            expect_eq("clean dry_run → 200", r.status_code, 200)
+            expect_eq(
+                "dry_run 只列当前存在的 4 项（installation_id / .credentials.json / secrets / web）",
+                sorted(i["name"] for i in j["items"]),
+                sorted([".credentials.json", "installation_id", "secrets", "web"]),
+            )
+            item = [i for i in j["items"] if i["name"] == "installation_id"][0]
+            check("dry_run 项含 is_dir / type / size", item["is_dir"] is False and item["type"] == "file" and item["size"] == 36, str(item))
+            check("dry_run 不删除任何文件", (env["codex"] / "installation_id").exists() and (env["codex"] / "secrets").is_dir())
+
+            r = client.post("/api/codex/clean", json={"dry_run": "yes"})
+            expect_eq("dry_run 非布尔 → 400", r.status_code, 400)
+
+            r = client.post("/api/codex/clean", json={"dry_run": False})
+            j = r.json()
+            check("dry_run=false → deleted=4 / absent=10 / failed=0 / ok=True", r.status_code == 200 and j["ok"] is True and j["deleted"] == 4 and j["absent"] == 10 and j["failed"] == 0, str({k: j.get(k) for k in ("ok", "deleted", "absent", "failed")}))
+            statuses = {x["name"]: x["status"] for x in j["results"]}
+            check(
+                "逐项核验：4 项 deleted，其余 10 项 absent",
+                sorted(k for k, v in statuses.items() if v == "deleted") == sorted([".credentials.json", "installation_id", "secrets", "web"])
+                and sum(1 for v in statuses.values() if v == "absent") == 10 and len(statuses) == 14,
+            )
+            check(
+                "保护文件 config.toml / sessions / skills / state.sqlite / other.json 仍在",
+                (env["codex"] / "config.toml").exists() and (env["codex"] / "sessions" / "s.jsonl").exists()
+                and (env["codex"] / "skills" / "k.md").exists() and (env["codex"] / "state.sqlite").exists() and (env["appdir"] / "other.json").exists(),
+            )
+            r = client.post("/api/codex/clean", json={})
+            j = r.json()
+            check("缺省 body 默认 dry_run=true（安全），此时 count=0", r.status_code == 200 and j["dry_run"] is True and j["count"] == 0)
+
+
+def main() -> int:
+    print("GPT-1Plus1-Manager selftest — 全部在临时目录中运行，不触碰真实 state / profile / .codex / 浏览器窗口")
+    tmp_root = Path(tempfile.mkdtemp(prefix="gptmgr_selftest_"))
+    try:
+        t_state(tmp_root)
+        t_days()
+        t_whitelist(tmp_root)
+        t_codex_clean(tmp_root)
+        t_process_match()
+        t_update_api(tmp_root)
+        t_launch_api(tmp_root)
+        t_retire_guards(tmp_root)
+        t_retire_happy(tmp_root)
+        t_retire_empty_b(tmp_root)
+        t_retire_clean_failure(tmp_root)
+        t_api_misc(tmp_root)
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+    print("\n" + "=" * 60)
+    print(f"selftest 汇总: PASS={_PASS}  FAIL={_FAIL}")
+    if _FAILED_NAMES:
+        print("失败项:")
+        for n in _FAILED_NAMES:
+            print("  - " + n)
+    print("=" * 60)
+    return 0 if _FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

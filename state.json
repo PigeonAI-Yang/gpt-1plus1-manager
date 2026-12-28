@@ -1,0 +1,26 @@
+{
+  "proxy_host": "127.0.0.1",
+  "proxy_port": 17890,
+  "slots": {
+    "slot_a": {
+      "label": "当前 Pro 主力号",
+      "profile_dir": "C:\\CleanBrowser\\OpenAI_Pro_New",
+      "status": "active_pro",
+      "created_at": "2026-12-28",
+      "pro_started_at": "2026-12-28",
+      "last_opened_at": null,
+      "open_count": 0,
+      "notes": ""
+    },
+    "slot_b": {
+      "label": "下月接班备用号",
+      "profile_dir": "C:\\CleanBrowser\\OpenAI_Pro_Next",
+      "status": "empty",
+      "created_at": null,
+      "pro_started_at": null,
+      "last_opened_at": null,
+      "open_count": 0,
+      "notes": ""
+    }
+  }
+}
