@@ -18,6 +18,9 @@ jobs:
     name: selftest
     runs-on: windows-latest
     timeout-minutes: 15
+    env:
+      # Runner 控制台默认 cp1252，selftest 输出含中文；强制 Python UTF-8 模式避免 UnicodeEncodeError
+      PYTHONUTF8: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
