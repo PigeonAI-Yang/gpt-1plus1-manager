@@ -760,9 +760,11 @@ def t_api_misc(tmp: Path) -> None:
 # 10. 桌面端入口 desktop_app 的纯函数（不拉起窗口 / 不碰 18990 真实服务）
 # ---------------------------------------------------------------------
 def t_desktop_app(tmp: Path) -> None:
-    section("10. desktop_app 纯函数（探测 / 自家服务判定 / 图标资产）")
+    section("10. desktop_app 纯函数（探测 / 接管关机 / 图标资产）")
     import threading
+    import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
 
     import desktop_app as D
 
@@ -813,6 +815,87 @@ def t_desktop_app(tmp: Path) -> None:
 
     check("is_own_service：缺 slots / 缺 app_version / None → False", D.is_own_service({"app_version": "1.0.0"}) is False and D.is_own_service({"slots": {}}) is False and D.is_own_service(None) is False)
     check("is_own_service：app_version + slots → True", D.is_own_service({"app_version": "1.0.0", "slots": {}}) is True)
+    check("desktop_app 已移除 attach 模式常量", not hasattr(D, "MODE_ATTACH"))
+
+    raw = TestClient(A.app, base_url="http://127.0.0.1")
+    expect_eq("/api/shutdown 缺少自定义头 → 403", raw.post("/api/shutdown").status_code, 403)
+    with patched(_SERVER=None):
+        r = make_client().post("/api/shutdown")
+        body = r.json()
+        check(
+            "TestClient 下 _SERVER=None → 503 且 ok=false / 错误文案精确",
+            r.status_code == 503 and body.get("ok") is False and body.get("error") == "服务不是经 app.py 入口启动，无法自停",
+            f"status={r.status_code} body={body}",
+        )
+    fake_uvicorn = SimpleNamespace(should_exit=False)
+    with patched(_SERVER=fake_uvicorn):
+        r = make_client().post("/api/shutdown")
+        expect_eq("monkeypatch _SERVER 后 /api/shutdown → 200 ok=true", (r.status_code, r.json().get("ok")), (200, True))
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and not fake_uvicorn.should_exit:
+            time.sleep(0.02)
+        check("0.5s 内 should_exit 被置 True", fake_uvicorn.should_exit is True)
+    expect_eq("测试后 _SERVER 已恢复 None", A._SERVER, None)
+
+    class _ShutdownHandler(BaseHTTPRequestHandler):
+        deny = False
+
+        def do_POST(self):  # noqa: N802
+            valid = (
+                self.path == "/api/shutdown"
+                and self.headers.get(A.LOCAL_API_HEADER) == A.LOCAL_API_HEADER_VALUE
+                and self.headers.get("Content-Length") == "0"
+                and not self.deny
+            )
+            payload = {"ok": True} if valid else {"ok": False}
+            body = json.dumps(payload).encode()
+            self.send_response(200 if valid else 403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    shutdown_srv = ThreadingHTTPServer(("127.0.0.1", 0), _ShutdownHandler)
+    shutdown_port = shutdown_srv.server_address[1]
+    shutdown_thread = threading.Thread(target=shutdown_srv.serve_forever, daemon=True)
+    shutdown_thread.start()
+    try:
+        expect_eq("request_shutdown 路径/自定义头/Content-Length 正确且 200 ok=true → True", D.request_shutdown("127.0.0.1", shutdown_port), True)
+        _ShutdownHandler.deny = True
+        expect_eq("request_shutdown 收到 403 → False", D.request_shutdown("127.0.0.1", shutdown_port), False)
+    finally:
+        _ShutdownHandler.deny = False
+        shutdown_srv.shutdown()
+        shutdown_srv.server_close()
+    expect_eq("request_shutdown 连接已关闭端口 → False", D.request_shutdown("127.0.0.1", shutdown_port, timeout=0.3), False)
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(0.05)
+    listen_port = listener.getsockname()[1]
+    accepting = True
+
+    def accept_loop() -> None:
+        while accepting:
+            try:
+                conn, _addr = listener.accept()
+                conn.close()
+            except OSError:
+                pass
+
+    accept_thread = threading.Thread(target=accept_loop, daemon=True)
+    accept_thread.start()
+    try:
+        expect_eq("wait_port_free 端口监听中且短超时 → False", D.wait_port_free("127.0.0.1", listen_port, timeout=0.25), False)
+    finally:
+        accepting = False
+        listener.close()
+        accept_thread.join(timeout=1.0)
+    expect_eq("wait_port_free 端口关闭后 → True", D.wait_port_free("127.0.0.1", listen_port, timeout=0.5), True)
 
     icon = HERE / "app.ico"
     raw = icon.read_bytes() if icon.is_file() else b""

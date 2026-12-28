@@ -3,12 +3,12 @@
 启动流程：
   1. 命名 Mutex 单实例：已有桌面窗口 → 找到它并拉到前台 → 退出 0；找不到 → 直接退出 0。
   2. 探测 127.0.0.1:18990：
-     * 未监听        → 本进程后台 daemon 线程起 uvicorn（owner=True）
-     * 已监听且 /api/status 是自家服务（含 app_version + slots）→ attach（owner=False，不启第二个服务）
-     * 端口被其它程序占用 → 记日志并退出，不硬闯
+     * 端口被其它程序占用 → 记日志并退出 2，不硬闯
+     * 已监听且 /api/status 是自家旧独立服务 → POST /api/shutdown 请它退出并等端口释放；停不掉退出 3
+     * 未监听或旧服务已退出 → 本进程后台 daemon 线程起内嵌 uvicorn，本进程是唯一宿主
   3. 主线程用 pywebview 打开原生窗口（Edge WebView2）；pywebview 不可用/初始化失败时
      回退默认浏览器打开（写日志）。
-  4. 窗口关闭后：owner 则 server.should_exit=True 并等线程退出（端口释放），随后进程退出。
+  4. 窗口关闭或异常路径都在 finally 中停止内嵌服务、释放端口，随后进程退出。
 
 由 pythonw.exe 启动时无控制台窗口；日志写 logs/desktop.log（uvicorn 的 stderr 走 app.py 的
 _ensure_pythonw_streams → logs/server.log）。
@@ -45,14 +45,11 @@ STATUS_TIMEOUT = 1.5
 SERVER_START_TIMEOUT = 25.0
 SERVER_STOP_TIMEOUT = 10.0
 
-MODE_ATTACH = "attach"
-MODE_OWNER = "owner"
-
 PROBE_DOWN = "down"
 PROBE_OURS = "ours"
 PROBE_FOREIGN = "foreign"
 
-# 单实例：命名 Mutex（仅约束桌面窗口实例；后台 python app.py 服务不受影响，窗口仍走 probe attach）
+# 单实例：命名 Mutex（仅约束桌面窗口实例；独立 python app.py 服务会被先请求退出再由本进程接管）
 MUTEX_NAME = r"Local\GPT1Plus1Manager.DesktopApp"
 ERROR_ALREADY_EXISTS = 183
 SW_RESTORE = 9
@@ -177,8 +174,44 @@ def probe(host: str = A.SERVER_HOST, port: int = A.SERVER_PORT) -> tuple[str, Op
     return PROBE_FOREIGN, None
 
 
+def request_shutdown(host: str, port: int, timeout: float = 2.0) -> bool:
+    """POST /api/shutdown（http.client 直连，不走系统代理）；仅 200 且 ok=true 视为已接受。"""
+    conn: Optional[http.client.HTTPConnection] = None
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.request(
+            "POST",
+            "/api/shutdown",
+            body=b"",
+            headers={A.LOCAL_API_HEADER: A.LOCAL_API_HEADER_VALUE, "Content-Length": "0"},
+        )
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            return False
+        data = json.loads(raw.decode("utf-8"))
+        return isinstance(data, dict) and data.get("ok") is True
+    except (OSError, http.client.HTTPException, ValueError, UnicodeDecodeError):
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def wait_port_free(host: str, port: int, timeout: float = 5.0) -> bool:
+    """每 0.1s 探测端口；超时仍开放返回 False。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        if not tcp_open(host, port, timeout=0.2):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.1, remaining))
+
+
 # =====================================================================
-# 内嵌 uvicorn（owner 模式）
+# 内嵌 uvicorn（桌面进程唯一宿主）
 # =====================================================================
 def start_server(host: str = A.SERVER_HOST, port: int = A.SERVER_PORT) -> tuple[Any, threading.Thread]:
     """在 daemon 线程起 uvicorn.Server(Config(app))，等到 server.started 且端口可连。"""
@@ -310,20 +343,24 @@ def main() -> int:
         )
         return 0
 
-    # 2) 探测 18990
+    # 2) 探测并接管 18990：桌面进程永远是内嵌服务的唯一宿主
     state, status = probe(host, port)
     if state == PROBE_FOREIGN:
-        log.error("端口 %s:%s 已被其它程序占用（/api/status 非 GPT-1Plus1-Manager），退出", host, port)
+        log.error("端口 %s:%s 已被其它程序占用（/api/status 非 GPT-1Plus1-Manager），退出 2", host, port)
         return 2
+    if state == PROBE_OURS:
+        version = status.get("app_version") if isinstance(status, dict) else None
+        log.info("检测到已有 GPT-1Plus1-Manager 独立服务（app_version=%s），请求其退出并等待端口释放", version)
+        if not request_shutdown(host, port) or not wait_port_free(host, port, timeout=5.0):
+            log.error("已有 GPT-1Plus1-Manager 服务未能退出或端口 %s:%s 未释放，退出 3", host, port)
+            return 3
+        log.info("已有服务已退出，端口 %s:%s 已释放，由本进程接管", host, port)
+    else:
+        log.info("端口 %s:%s 未监听，启动内嵌 uvicorn 服务", host, port)
 
     server: Any = None
     thread: Optional[threading.Thread] = None
-    if state == PROBE_OURS:
-        mode = MODE_ATTACH
-        log.info("检测到已有 GPT-1Plus1-Manager 服务（app_version=%s），attach 复用，不启动第二个服务", status.get("app_version"))  # type: ignore[union-attr]
-    else:
-        mode = MODE_OWNER
-        log.info("端口 %s:%s 未监听，启动内嵌 uvicorn 服务", host, port)
+    try:
         try:
             server, thread = start_server(host, port)
         except Exception:
@@ -331,33 +368,32 @@ def main() -> int:
             return 1
         log.info("内嵌服务已就绪 pid=%s addr=%s:%s", os.getpid(), host, port)
 
-    # 3) 原生窗口（主线程阻塞）
-    ok = run_webview(url)
+        # 3) 原生窗口（主线程阻塞）
+        ok = run_webview(url)
+        if ok:
+            log.info("窗口已关闭，desktop_app 退出 pid=%s", os.getpid())
+            return 0
 
-    # 4a) 窗口正常关闭：owner 停服释放端口后退出
-    if ok:
-        if mode == MODE_OWNER and server is not None and thread is not None:
-            stop_server(server, thread, host, port)
-        log.info("窗口已关闭，desktop_app 退出 pid=%s mode=%s", os.getpid(), mode)
-        return 0
-
-    # 4b) 回退：默认浏览器打开
-    log.warning("原生窗口不可用，回退默认浏览器打开 %s", url)
-    try:
-        webbrowser.open(url)
-    except Exception:
-        log.exception("webbrowser.open 失败")
-    if mode == MODE_OWNER and thread is not None:
-        log.info("owner 回退模式：保持内嵌服务运行，直到本进程被结束")
+        # 4) 回退：默认浏览器打开；保持旧行为，进程继续作为页面服务宿主直到被结束
+        log.warning("原生窗口不可用，回退默认浏览器打开 %s", url)
         try:
-            while thread.is_alive():
-                thread.join(timeout=1.0)
-        except KeyboardInterrupt:
-            pass
-        if server is not None:
-            stop_server(server, thread, host, port)
-    log.info("desktop_app 退出 pid=%s mode=%s（回退浏览器）", os.getpid(), mode)
-    return 0
+            webbrowser.open(url)
+        except Exception:
+            log.exception("webbrowser.open 失败")
+        if thread is not None:
+            log.info("回退模式：保持内嵌服务运行，直到本进程被结束")
+            try:
+                while thread.is_alive():
+                    thread.join(timeout=1.0)
+            except KeyboardInterrupt:
+                pass
+        log.info("desktop_app 退出 pid=%s（回退浏览器）", os.getpid())
+        return 0
+    finally:
+        if server is not None and thread is not None:
+            stopped = stop_server(server, thread, host, port)
+            if not stopped:
+                log.error("内嵌服务停止后线程或端口仍未释放")
 
 
 if __name__ == "__main__":
