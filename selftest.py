@@ -890,6 +890,123 @@ def t_adversarial_regressions(tmp: Path) -> None:
     check("IPv6 代理地址自动加方括号", "--proxy-server=http://[::1]:17890" in cmd6, str(cmd6))
 
 
+# ---------------------------------------------------------------------
+# 12. 原对抗报告回归：B1 / B2 / B3 / B5 / B7
+# ---------------------------------------------------------------------
+def t_original_adversarial_report(tmp: Path) -> None:
+    section("12. 原对抗报告回归：B1 日期 / B2 占用 / B3 路径规范化 / B5 端口 / B7 自证钩子")
+
+    # B1：远期日期必须 400 且不得落盘；即使 state 被手工写坏，status 也不得永久 500。
+    state_dir = tmp / "adversarial_b1"
+    state_dir.mkdir()
+    sf = state_dir / "state.json"
+    with patched(STATE_FILE=sf, CODEX_ROOT=state_dir / "no_codex", CODEX_ROAMING_DIR=state_dir / "no_appdata"):
+        client = TestClient(
+            A.app,
+            base_url="http://127.0.0.1",
+            headers={A.LOCAL_API_HEADER: A.LOCAL_API_HEADER_VALUE},
+            raise_server_exceptions=False,
+        )
+        before = A.load_state()
+        r = client.post("/api/slot/slot_b/update", json={"created_at": "9999-12-31", "status": "nurturing"})
+        expect_eq("B1 远期 slot_b.created_at=9999-12-31 → 400 拒绝", r.status_code, 400)
+        after = A.load_state()
+        check("B1 非法日期不得写入 state.json", after["slots"]["slot_b"]["created_at"] == before["slots"]["slot_b"]["created_at"], json.dumps(after["slots"]["slot_b"], ensure_ascii=False))
+        r = client.post("/api/slot/slot_a/update", json={"pro_started_at": "9999-12-04"})
+        expect_eq("B1 slot_a.pro_started_at=9999-12-04（+28 天溢出）→ 400 拒绝", r.status_code, 400)
+        r = client.post("/api/slot/slot_b/update", json={"created_at": "2026-12-20", "status": "nurturing"})
+        expect_eq("B1 正常养号日期仍可更新", r.status_code, 200)
+
+        bad = A.load_state()
+        bad["slots"]["slot_b"].update({"created_at": "9999-12-31", "status": "nurturing"})
+        bad["slots"]["slot_a"]["pro_started_at"] = "9999-12-04"
+        A.save_state(bad)
+        r = client.get("/api/status")
+        check("B1 手工写入坏日期后 GET /api/status 仍不得 500", r.status_code == 200, f"status={r.status_code} body={r.text[:180]}")
+
+    # B2/B3：末尾点/尾空格/verbatim 前缀写法必须按同一真实目录识别占用，且删除校验返回规范路径。
+    env = build_retire_env(tmp, "adversarial_b2_b3")
+    busy_cmd = f'chrome.exe --user-data-dir="{env["a_dir"]}" https://chatgpt.com'
+    provider = lambda: [(777, busy_cmd)]  # noqa: E731
+    canonical_a = os.path.normpath(str(env["a_dir"]))
+    for spelling, label in [
+        (str(env["a_dir"]) + ".", "末尾点"),
+        (str(env["a_dir"]) + " ", "尾空格"),
+        ((chr(92) * 2 + "?" + chr(92)) + str(env["a_dir"]), "verbatim 前缀"),
+        ("//?/" + str(env["a_dir"]).replace("\\", "/"), "正斜杠 verbatim 前缀"),
+    ]:
+        hits = A.find_processes_using_path(spelling, provider=provider)
+        check(f"B2 {label} 非规范 profile_dir 不得绕过占用检测", [h["pid"] for h in hits] == [777], str(hits))
+
+    with patched(CLEAN_BROWSER_DIR=str(env["cb"]), BASE_DIR=env["cb"] / "GPT_Manager"):
+        for spelling, label in [
+            (str(env["a_dir"]) + ".", "末尾点"),
+            (str(env["a_dir"]) + " ", "尾空格"),
+            ((chr(92) * 2 + "?" + chr(92)) + str(env["a_dir"]), "verbatim 前缀"),
+        ("//?/" + str(env["a_dir"]).replace("\\", "/"), "正斜杠 verbatim 前缀"),
+        ]:
+            try:
+                got = A.validate_profile_dir_for_delete(spelling, other_profile_dirs=[str(env["b_dir"])])
+            except ValueError as e:
+                got = f"raised: {e}"
+            expect_eq(f"B3 删除护栏把{label}写法规范化为同一真实目录", got, canonical_a)
+        for bad, label in [
+            ((chr(92) * 2 + "?" + chr(92) + "C:" + chr(92) + "Windows" + chr(92) + "System32"), "verbatim 受保护路径"),
+            ("\\localhost\C$\Windows\System32", "UNC 管理共享"),
+            (r"C:\PROGRA~1\Google", "8.3 短名"),
+        ]:
+            raised = False
+            try:
+                A.validate_profile_dir_for_delete(bad, other_profile_dirs=[])
+            except ValueError:
+                raised = True
+            check(f"B3 删除护栏拒绝 {label}", raised)
+
+    with patched(STATE_FILE=env["state_file"], CLEAN_BROWSER_DIR=str(env["cb"]), CODEX_ROOT=env["codex"], CODEX_ROAMING_DIR=env["appdir"], PROCESS_PROVIDER=provider):
+        client = TestClient(
+            A.app,
+            base_url="http://127.0.0.1",
+            headers={A.LOCAL_API_HEADER: A.LOCAL_API_HEADER_VALUE},
+            raise_server_exceptions=False,
+        )
+        seed_retire_state(env, "ready")
+        st = A.load_state()
+        st["slots"]["slot_a"]["profile_dir"] = str(env["a_dir"]) + "."
+        A.save_state(st)
+        r = client.post("/api/slot/retire-and-promote", json={"confirm": True})
+        expect_eq("B2 末尾点 profile_dir 被占用时 retire → 409 而不是强删", r.status_code, 409)
+        check("B2 占用拦截后临时 profile 与 Codex 均未被动过", env["a_dir"].is_dir() and (env["codex"] / "installation_id").exists())
+
+    # B5：超出 C long / 端口范围的 proxy_port 只能表现为代理不通，不得让 status 500。
+    try:
+        probe_result = A.probe_tcp("127.0.0.1", 10**30)
+    except OverflowError:
+        probe_result = "OverflowError"
+    expect_eq("B5 probe_tcp(proxy_port=10**30) 返回 False 且不抛 OverflowError", probe_result, False)
+
+    state_dir5 = tmp / "adversarial_b5"
+    state_dir5.mkdir()
+    sf5 = state_dir5 / "state.json"
+    with patched(STATE_FILE=sf5, CODEX_ROOT=state_dir5 / "no_codex", CODEX_ROAMING_DIR=state_dir5 / "no_appdata"):
+        st = A.default_state()
+        st["proxy_port"] = 10**30
+        sf5.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        client = TestClient(
+            A.app,
+            base_url="http://127.0.0.1",
+            headers={A.LOCAL_API_HEADER: A.LOCAL_API_HEADER_VALUE},
+            raise_server_exceptions=False,
+        )
+        r = client.get("/api/status")
+        check("B5 state 中 proxy_port=10**30 时 /api/status 仍 200 且 proxy_alive=False", r.status_code == 200 and r.json().get("proxy_alive") is False, f"status={r.status_code} body={r.text[:160]}")
+
+    # B7：data-loaded 是外部验收探针，只有首批状态真的拿到数据后才能置 1。
+    html = (HERE / "index.html").read_text(encoding="utf-8")
+    check(
+        "B7 data-loaded 只在 refreshStatus 返回真实数据后设置",
+        "refreshStatus(false).then(function (data)" in html and "if (!data)" in html and "data-loaded" in html,
+    )
+
 def main() -> int:
     print("GPT-1Plus1-Manager selftest — 全部在临时目录中运行，不触碰真实 state / profile / .codex / 浏览器窗口")
     tmp_root = Path(tempfile.mkdtemp(prefix="gptmgr_selftest_"))
@@ -908,6 +1025,7 @@ def main() -> int:
         t_api_misc(tmp_root)
         t_desktop_app(tmp_root)
         t_adversarial_regressions(tmp_root)
+        t_original_adversarial_report(tmp_root)
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
     print("\n" + "=" * 60)
