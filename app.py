@@ -51,6 +51,11 @@ APP_VERSION = "1.0.0"
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "state.json"
 INDEX_FILE = BASE_DIR / "index.html"
+STATIC_DIR = BASE_DIR / "static"
+STATIC_FILE_TYPES = {
+    "app.js": "text/javascript; charset=utf-8",
+    "style.css": "text/css; charset=utf-8",
+}
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 18990
 
@@ -641,6 +646,17 @@ def index() -> Response:
 @app.get("/favicon.ico")
 def favicon() -> Response:
     return Response(status_code=204)
+
+
+@app.get("/static/{filename}")
+def static_file(filename: str) -> Response:
+    media_type = STATIC_FILE_TYPES.get(filename)
+    if media_type is None:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "静态资源不存在"})
+    path = STATIC_DIR / filename
+    if not path.is_file():
+        return JSONResponse(status_code=404, content={"ok": False, "error": "静态资源不存在"})
+    return FileResponse(str(path), media_type=media_type, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/status")

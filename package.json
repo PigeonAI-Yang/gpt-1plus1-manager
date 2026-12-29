@@ -1,0 +1,8 @@
+{
+  "name": "gpt-1plus1-manager",
+  "version": "1.0.0",
+  "private": true,
+  "devDependencies": {
+    "eslint": "10.17.0"
+  }
+}
