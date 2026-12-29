@@ -1,6 +1,8 @@
 {
-  "app.py": 970,
-  "index.html": 1026,
-  "selftest.py": 1280,
-  "desktop_app.py": 400
+  "app.py": 986,
+  "index.html": 215,
+  "selftest.py": 1299,
+  "desktop_app.py": 400,
+  "static/app.js": 510,
+  "static/style.css": 299
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -168,11 +169,36 @@ def rule_core_purity_boundary() -> RuleResult:
                             details.append(f"{rel}:{node.lineno}: 禁止调用 subprocess.{func.attr}")
     return RuleResult(not details, "core 纯净边界：core/*.py 无禁用 IO/网络/进程依赖与动态执行调用", details)
 
+
+INLINE_FRONTEND_BLOCK_RE = re.compile(r"<(script|style)\b[^>]*>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+
+
+def rule_no_inline_frontend_assets() -> RuleResult:
+    """index.html 不得重新长出非空内联 script/style；外链标签之间只允许空白。"""
+    rel = "index.html"
+    path = ROOT / rel
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return RuleResult(False, "前端不得内联脚本样式：无法读取 index.html", [f"{type(exc).__name__}: {exc}"])
+
+    details: list[str] = []
+    for match in INLINE_FRONTEND_BLOCK_RE.finditer(text):
+        content = match.group(2)
+        if not content.strip():
+            continue
+        first_non_ws = match.start(2) + len(content) - len(content.lstrip())
+        line = text.count("\n", 0, first_non_ws) + 1
+        tag = match.group(1).lower()
+        details.append(f"{rel}:{line}: 禁止非空内联 <{tag}> 内容块（请放入 static/ 外链文件）")
+    return RuleResult(not details, "前端不得内联脚本样式：index.html 无内联 <script>/<style> 内容块", details)
+
 Rule = Callable[[], RuleResult]
 RULES: list[Rule] = [
     rule_no_personal_identifier,
     rule_line_ratchet,
     rule_core_purity_boundary,
+    rule_no_inline_frontend_assets,
 ]
 
 

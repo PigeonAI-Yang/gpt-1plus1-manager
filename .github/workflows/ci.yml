@@ -62,3 +62,9 @@ jobs:
 
       - name: Repository guard
         run: python scripts/guard.py
+
+      - name: Install frontend lint dependencies
+        run: npm ci
+
+      - name: ESLint
+        run: npx eslint static/app.js

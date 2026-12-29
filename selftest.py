@@ -72,6 +72,12 @@ def make_client() -> TestClient:
     )
 
 
+def frontend_source() -> str:
+    html = (HERE / "index.html").read_text(encoding="utf-8")
+    js = (HERE / "static" / "app.js").read_text(encoding="utf-8")
+    return html + "\n" + js
+
+
 def _env_fingerprint(paths: Iterable[str | Path]) -> dict[str, dict[str, Any]]:
     """记录路径存在性与浅层指纹；目录只看顶层条目，不递归深扫。"""
     result: dict[str, dict[str, Any]] = {}
@@ -847,8 +853,21 @@ def t_api_misc(tmp: Path) -> None:
         with make_client() as client:
             r = client.get("/")
             expect_eq("GET / → 200", r.status_code, 200)
-            check("GET / 返回同源单文件 index.html 内容", "GPT-1Plus1-Manager" in r.text and "/api/status" in r.text and "modalRetire" in r.text)
+            check("GET / 返回前端 HTML 骨架", "GPT-1Plus1-Manager" in r.text)
+            front = frontend_source()
+            check("前端 HTML+JS 保留 API 与退役弹窗钩子", "/api/status" in front and "modalRetire" in front)
             expect_eq("GET /favicon.ico → 204", client.get("/favicon.ico").status_code, 204)
+
+            r = client.get("/static/app.js")
+            expect_eq("GET /static/app.js → 200", r.status_code, 200)
+            check("GET /static/app.js Content-Type 含 text/javascript", "text/javascript" in r.headers.get("content-type", ""), r.headers.get("content-type", ""))
+            r = client.get("/static/style.css")
+            expect_eq("GET /static/style.css → 200", r.status_code, 200)
+            check("GET /static/style.css Content-Type 含 text/css", "text/css" in r.headers.get("content-type", ""), r.headers.get("content-type", ""))
+            expect_eq("GET /static/other.js → 404", client.get("/static/other.js").status_code, 404)
+            expect_eq("GET /static/../state.json → 404", client.get("/static/../state.json").status_code, 404)
+            index_html = (HERE / "index.html").read_text(encoding="utf-8")
+            check("index.html 引用拆分后的静态资源", "/static/app.js" in index_html and "/static/style.css" in index_html)
 
             r = client.post("/api/codex/clean", json={"dry_run": True})
             j = r.json()
@@ -1092,10 +1111,10 @@ def t_adversarial_regressions(tmp: Path) -> None:
                 and A.load_state()["slots"]["slot_a"]["profile_dir"] == str(env2["a_dir"]),
             )
 
-    html = (HERE / "index.html").read_text(encoding="utf-8")
-    check("前端 API 请求统一携带 X-GPT-Manager-Request", "X-GPT-Manager-Request" in html)
-    check("前端 launch 有 in-flight 防重复点击保护", "launchInFlight" in html and "已忽略重复点击" in html)
-    check("前端按钮文案不再把 Edge 回退误称 Chrome", "一键隔离启动浏览器</button>" in html and "一键隔离启动 Chrome</button>" not in html)
+    front = frontend_source()
+    check("前端 API 请求统一携带 X-GPT-Manager-Request", "X-GPT-Manager-Request" in front)
+    check("前端 launch 有 in-flight 防重复点击保护", "launchInFlight" in front and "已忽略重复点击" in front)
+    check("前端按钮文案不再把 Edge 回退误称 Chrome", "一键隔离启动浏览器</button>" in front and "一键隔离启动 Chrome</button>" not in front)
 
     cmd6 = A.build_launch_command("browser.exe", r"C:\CleanBrowser\P", "::1", 17890)
     check("IPv6 代理地址自动加方括号", "--proxy-server=http://[::1]:17890" in cmd6, str(cmd6))
@@ -1213,10 +1232,10 @@ def t_original_adversarial_report(tmp: Path) -> None:
         check("B5 state 中 proxy_port=10**30 时 /api/status 仍 200 且 proxy_alive=False", r.status_code == 200 and r.json().get("proxy_alive") is False, f"status={r.status_code} body={r.text[:160]}")
 
     # B7：data-loaded 是外部验收探针，只有首批状态真的拿到数据后才能置 1。
-    html = (HERE / "index.html").read_text(encoding="utf-8")
+    front = frontend_source()
     check(
         "B7 data-loaded 只在 refreshStatus 返回真实数据后设置",
-        "refreshStatus(false).then(function (data)" in html and "if (!data)" in html and "data-loaded" in html,
+        "refreshStatus(false).then(function (data)" in front and "if (!data)" in front and "data-loaded" in front,
     )
 
 
