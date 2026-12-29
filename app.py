@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import socket
 import stat
@@ -21,13 +20,32 @@ import sys
 import tempfile
 import threading
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, Optional
 
 import uvicorn
 from fastapi import Body, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+
+from core import dates as core_dates
+from core import paths as core_paths
+from core.allowlist import CODEX_DIR_NAMES as CODEX_DIR_NAMES
+from core.allowlist import CODEX_FILE_NAMES as CODEX_FILE_NAMES
+from core.allowlist import CODEX_PROTECTED_NAMES as CODEX_PROTECTED_NAMES
+from core.allowlist import CODEX_WEB_NAME as CODEX_WEB_NAME
+from core.dates import SLOT_A_CASHOUT_DAY as SLOT_A_CASHOUT_DAY
+from core.dates import SLOT_A_CYCLE_DAYS as SLOT_A_CYCLE_DAYS
+from core.dates import SLOT_B_NURTURE_DAYS as SLOT_B_NURTURE_DAYS
+from core.dates import enrich_slot as core_enrich_slot
+from core.dates import parse_iso_date, safe_add_days
+from core.paths import canonicalize_path_for_identity, find_process_hits, path_identity_key, strip_windows_verbatim_prefix
+
+_DATE_RE = core_dates._DATE_RE
+_iso_after_days = safe_add_days
+_USER_DATA_DIR_RE = core_paths._USER_DATA_DIR_RE
+_path_identity_key = path_identity_key
+_strip_windows_verbatim_prefix = strip_windows_verbatim_prefix
 
 APP_VERSION = "1.0.0"
 BASE_DIR = Path(__file__).resolve().parent
@@ -57,12 +75,8 @@ EDGE_CANDIDATES = (
 
 SLOT_IDS = ("slot_a", "slot_b")
 ALLOWED_STATUSES = ("empty", "nurturing", "standby", "active_pro", "retired")
-SLOT_A_CYCLE_DAYS = 28          # 4 周
-SLOT_A_CASHOUT_DAY = 21         # 满 21 天进入第 4 周，可安全出 API 赠金
-SLOT_B_NURTURE_DAYS = 14        # 满 14 天养满可接班
 _DEFAULT_PROXY_HOST = "127.0.0.1"
 _DEFAULT_PROXY_PORT = 17890
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MIN_SLOT_DATE = date(2000, 1, 1)
 MAX_SLOT_DATE = date(2100, 12, 31)
 
@@ -72,30 +86,6 @@ MAX_SLOT_DATE = date(2100, 12, 31)
 # 根目录不写死个人路径：优先读 CODEX_HOME 环境变量，否则用当前用户的 ~/.codex
 CODEX_ROOT = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
 CODEX_ROAMING_DIR = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "Codex"
-
-CODEX_FILE_NAMES: tuple[str, ...] = (
-    ".credentials.json",
-    ".cockpit_codex_auth.json",
-    ".cockpit_codex_auth.json.bak",
-    "auth.json.bak",
-    "auth.json.lock",
-    "auth.lock",
-    "cap_sid",
-    "installation_id",
-    ".codex-global-state.json",
-    ".codex-global-state.json.bak",
-    ".codex-global-state.json.bak.bak",
-)
-CODEX_DIR_NAMES: tuple[str, ...] = (
-    "secrets",
-    ".sandbox-secrets",
-)
-CODEX_WEB_NAME = "web"   # %APPDATA%\Codex\web
-
-# 明确保护、永不作为清理目标的名字（用于文档与自测断言）
-CODEX_PROTECTED_NAMES: tuple[str, ...] = (
-    "config.toml", ".env", "worktrees", "skills", "agents", "projects", "memories", "sessions",
-)
 
 STATE_LOCK = threading.RLock()
 CLEAN_LOCK = threading.Lock()
@@ -198,72 +188,10 @@ def save_state(state: dict[str, Any]) -> None:
 
 
 # =====================================================================
-# 日期与派生天数
+# 日期与派生天数（纯逻辑在 core.dates；此处只注入文件系统探测）
 # =====================================================================
-def parse_iso_date(value: Any) -> Optional[date]:
-    if not value or not isinstance(value, str):
-        return None
-    s = value.strip()
-    if not _DATE_RE.match(s):
-        return None
-    try:
-        return datetime.strptime(s, "%Y-%m-%d").date()
-    except ValueError:
-        return None
-
-
-def _iso_after_days(start: date, days: int) -> Optional[str]:
-    try:
-        return (start + timedelta(days=days)).isoformat()
-    except OverflowError:
-        return None
-
-
 def _enrich_slot(slot_id: str, slot: dict[str, Any], today: date) -> dict[str, Any]:
-    out = dict(slot)
-    out["slot_id"] = slot_id
-    profile_dir = out.get("profile_dir") or ""
-    out["profile_exists"] = bool(profile_dir) and os.path.isdir(profile_dir)
-
-    if slot_id == "slot_a":
-        start = parse_iso_date(out.get("pro_started_at")) or parse_iso_date(out.get("created_at"))
-        if start is not None:
-            elapsed = max(0, (today - start).days)
-            ready = elapsed >= SLOT_A_CASHOUT_DAY
-            out["elapsed_days"] = elapsed
-            out["days_left_to_4weeks"] = max(0, SLOT_A_CYCLE_DAYS - elapsed)
-            out["week4_cashout_ready"] = ready
-            out["progress_pct_4weeks"] = round(min(elapsed, SLOT_A_CYCLE_DAYS) / SLOT_A_CYCLE_DAYS * 100, 1)
-            out["week4_ready_date"] = _iso_after_days(start, SLOT_A_CASHOUT_DAY)
-            out["cycle_end_date"] = _iso_after_days(start, SLOT_A_CYCLE_DAYS)
-            out["cashout_badge"] = "第 4 周：可安全出 API 赠金" if ready else None
-        else:
-            out["elapsed_days"] = None
-            out["days_left_to_4weeks"] = None
-            out["week4_cashout_ready"] = False
-            out["progress_pct_4weeks"] = 0.0
-            out["week4_ready_date"] = None
-            out["cycle_end_date"] = None
-            out["cashout_badge"] = None
-    else:
-        start = parse_iso_date(out.get("created_at"))
-        if start is not None:
-            days = max(0, (today - start).days)
-            ready = days >= SLOT_B_NURTURE_DAYS
-            out["nurture_days"] = days
-            out["days_left_to_nurture"] = max(0, SLOT_B_NURTURE_DAYS - days)
-            out["nurture_ready"] = ready
-            out["progress_pct_nurture"] = round(min(days, SLOT_B_NURTURE_DAYS) / SLOT_B_NURTURE_DAYS * 100, 1)
-            out["nurture_ready_date"] = _iso_after_days(start, SLOT_B_NURTURE_DAYS)
-            out["nurture_badge"] = "已养满：可随时接班" if ready else None
-        else:
-            out["nurture_days"] = None
-            out["days_left_to_nurture"] = None
-            out["nurture_ready"] = False
-            out["progress_pct_nurture"] = 0.0
-            out["nurture_ready_date"] = None
-            out["nurture_badge"] = None
-    return out
+    return core_enrich_slot(slot_id, slot, today, path_exists=os.path.isdir)
 
 
 def _err(status_code: int, message: str, **extra: Any) -> JSONResponse:
@@ -551,77 +479,10 @@ def _query_process_command_lines() -> list[tuple[int, str]]:
     return out
 
 
-def _strip_windows_verbatim_prefix(path: str) -> str:
-    r"""去掉 Windows \\?\ / \\?\UNC\ verbatim 前缀，得到可比较的常规路径拼写。"""
-    p = path
-    lower = p.lower()
-    if lower.startswith("\\\\?\\unc\\"):
-        return "\\\\" + p[8:]
-    if lower.startswith("\\\\?\\"):
-        return p[4:]
-    return p
-
-
-def canonicalize_path_for_identity(path: str) -> str:
-    r"""按 Windows 文件命名语义规范化路径拼写。
-
-    `os.path.normpath` 不会去末尾点/空格，也不理解 `\?\` verbatim 前缀；
-    这些写法在正常（非 verbatim）Windows 文件 API 下会解析到同一目录。
-    删除边界和进程占用匹配必须使用这个身份形式，否则字符串比较会被绕过。
-    """
-    p = str(path)
-    if len(p) >= 2 and p[0] == p[-1] == '"':
-        p = p[1:-1]
-    if os.name == "nt":
-        p = p.replace("/", chr(92))
-    p = _strip_windows_verbatim_prefix(p)
-    p = os.path.normpath(p)
-    drive, rest = os.path.splitdrive(p)
-    parts = []
-    for part in rest.split(os.sep):
-        if part not in ("", ".", ".."):
-            part = part.rstrip(" .")
-        parts.append(part)
-    return drive + os.sep.join(parts)
-
-
-def _path_identity_key(path: str) -> str:
-    return os.path.normcase(canonicalize_path_for_identity(path))
-
-
-_USER_DATA_DIR_RE = re.compile(r"--user-data-dir(?:=|\s+)(\"[^\"]+\"|\S+)", re.IGNORECASE)
-
-
 def find_processes_using_path(path: str, provider: Optional[Callable[[], list[tuple[int, str]]]] = None) -> list[dict[str, Any]]:
-    """按进程命令行是否使用 profile 路径判断占用（边界匹配，OpenAI_Pro_New 不误配 OpenAI_Pro_New2）。"""
-    if not path:
-        return []
-    getter = provider or _query_process_command_lines
-    procs = getter()
-    target = canonicalize_path_for_identity(path)
-    target_key = os.path.normcase(target)
-    boundary_chars = {" ", chr(9), chr(13), chr(10), chr(34), chr(39), "/", chr(92)}
-    hits: list[dict[str, Any]] = []
-    seen: set[int] = set()
-    for pid, cmdline in procs:
-        if not cmdline or pid in seen:
-            continue
-        normalized = os.path.normcase(cmdline)
-        exact_arg_hit = False
-        for match in _USER_DATA_DIR_RE.finditer(cmdline):
-            candidate_key = _path_identity_key(match.group(1))
-            if candidate_key == target_key or candidate_key.startswith(target_key + os.sep):
-                exact_arg_hit = True
-                break
-        substring_hit = False
-        pos = normalized.find(target_key)
-        if pos >= 0:
-            end = pos + len(target_key)
-            substring_hit = end == len(normalized) or normalized[end] in boundary_chars
-        if exact_arg_hit or substring_hit:
-            seen.add(pid)
-            hits.append({"pid": pid, "command_line": " ".join(cmdline.split())})
-    return hits
+    """查询进程后交给 core.paths 做纯匹配（边界匹配，OpenAI_Pro_New 不误配 OpenAI_Pro_New2）。"""
+    getter = provider or PROCESS_PROVIDER
+    return find_process_hits(path, getter())
 
 
 PROCESS_PROVIDER: Callable[[], list[tuple[int, str]]] = _query_process_command_lines

@@ -58,7 +58,7 @@ jobs:
         run: python -m ruff check .
 
       - name: Mypy
-        run: python -m mypy app.py desktop_app.py selftest.py scripts/guard.py
+        run: python -m mypy app.py desktop_app.py selftest.py scripts/guard.py core
 
       - name: Repository guard
         run: python scripts/guard.py

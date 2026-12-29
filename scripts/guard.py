@@ -2,6 +2,7 @@
 """仓库结构守卫：脱敏检查、行数棘轮与后续结构规则的扩展点。"""
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -14,6 +15,25 @@ LIMITS_FILE = Path("scripts/guard_limits.json")
 PERSONAL_TOKEN = "yang" + "da01"
 DEFAULT_PY_LINE_LIMIT = 400
 REQUIRED_LIMIT_FILES = ("app.py", "index.html", "selftest.py", "desktop_app.py")
+CORE_FORBIDDEN_IMPORTS = frozenset({
+    "app",
+    "desktop_app",
+    "fastapi",
+    "uvicorn",
+    "starlette",
+    "httpx",
+    "subprocess",
+    "socket",
+    "http",
+    "webbrowser",
+    "webview",
+    "threading",
+    "ctypes",
+    "shutil",
+})
+CORE_FORBIDDEN_CALL_NAMES = frozenset({"open", "eval", "exec", "__import__", "compile"})
+CORE_FORBIDDEN_OS_CALLS = frozenset({"remove", "unlink", "rmdir", "removedirs", "rename", "renames", "replace", "makedirs"})
+CORE_FORBIDDEN_PATH_CALLS = frozenset({"unlink", "rmdir", "mkdir", "write_text", "write_bytes", "open"})
 
 
 @dataclass(frozen=True)
@@ -93,10 +113,66 @@ def rule_line_ratchet() -> RuleResult:
     return RuleResult(not details, "行数棘轮：核心文件未超过上限，其他 Python 文件保持小型化", details)
 
 
+def _forbidden_core_module(name: str) -> str | None:
+    for forbidden in sorted(CORE_FORBIDDEN_IMPORTS):
+        if name == forbidden or name.startswith(forbidden + "."):
+            return forbidden
+    return None
+
+
+def _root_name(node: ast.AST) -> str | None:
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        return cur.id
+    return None
+
+
+def rule_core_purity_boundary() -> RuleResult:
+    """core/*.py 必须保持纯逻辑：不得 import IO/网络/进程依赖，不得直接调用写入或动态执行入口。"""
+    details: list[str] = []
+    for path in sorted((ROOT / "core").glob("*.py")):
+        rel = path.relative_to(ROOT).as_posix()
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            details.append(f"{rel}: 无法解析 {type(exc).__name__}: {exc}")
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    forbidden = _forbidden_core_module(alias.name)
+                    if forbidden is not None:
+                        details.append(f"{rel}:{node.lineno}: 禁止 import {alias.name}（命中 {forbidden}）")
+            elif isinstance(node, ast.ImportFrom):
+                candidates = [node.module] if node.module else []
+                if node.level and not node.module:
+                    candidates.extend(alias.name for alias in node.names)
+                for candidate in candidates:
+                    forbidden = _forbidden_core_module(candidate)
+                    if forbidden is not None:
+                        details.append(f"{rel}:{node.lineno}: 禁止 import {candidate}（命中 {forbidden}）")
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Name) and func.id in CORE_FORBIDDEN_CALL_NAMES:
+                    details.append(f"{rel}:{node.lineno}: 禁止调用 {func.id}")
+                elif isinstance(func, ast.Attribute):
+                    if func.attr in CORE_FORBIDDEN_PATH_CALLS:
+                        details.append(f"{rel}:{node.lineno}: 禁止调用 Path.{func.attr} 等文件写入/删除方法")
+                    else:
+                        root = _root_name(func.value)
+                        if root == "os" and func.attr in CORE_FORBIDDEN_OS_CALLS:
+                            details.append(f"{rel}:{node.lineno}: 禁止调用 os.{func.attr}")
+                        elif root == "subprocess":
+                            details.append(f"{rel}:{node.lineno}: 禁止调用 subprocess.{func.attr}")
+    return RuleResult(not details, "core 纯净边界：core/*.py 无禁用 IO/网络/进程依赖与动态执行调用", details)
+
 Rule = Callable[[], RuleResult]
 RULES: list[Rule] = [
     rule_no_personal_identifier,
     rule_line_ratchet,
+    rule_core_purity_boundary,
 ]
 
 

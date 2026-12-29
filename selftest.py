@@ -246,6 +246,77 @@ def t_days() -> None:
 
 
 # ---------------------------------------------------------------------
+# 2b. core/ 纯逻辑抽离等价性
+# ---------------------------------------------------------------------
+def t_core_extract(tmp: Path) -> None:
+    section("2b. core/ 纯逻辑抽离等价性")
+    import core.allowlist as core_allowlist
+    import core.dates as core_dates
+    import core.paths as core_paths
+
+    today = date(2026, 12, 29)
+    check(
+        "core.dates 三个周期常量与 app 模块级旧名字一致",
+        (core_dates.SLOT_A_CYCLE_DAYS, core_dates.SLOT_A_CASHOUT_DAY, core_dates.SLOT_B_NURTURE_DAYS)
+        == (A.SLOT_A_CYCLE_DAYS, A.SLOT_A_CASHOUT_DAY, A.SLOT_B_NURTURE_DAYS),
+    )
+    check(
+        "core.dates.parse_iso_date 有效/非法样例与 A.parse_iso_date 一致",
+        core_dates.parse_iso_date("2026-12-29") == A.parse_iso_date("2026-12-29") == date(2026, 12, 29)
+        and core_dates.parse_iso_date("2026-02-30") is A.parse_iso_date("2026-02-30") is None,
+    )
+    expect_eq("core.dates.safe_add_days 正常日期加法", core_dates.safe_add_days(date(2026, 12, 29), 21), "2027-01-19")
+    check("core.dates.safe_add_days 日期加法溢出返回 None", core_dates.safe_add_days(date(9999, 12, 31), 1) is None)
+
+    missing_profile = str(tmp / "core_missing_profile")
+    sample_a = {
+        "profile_dir": missing_profile,
+        "status": "active_pro",
+        "created_at": "2026-12-08",
+        "pro_started_at": "2026-12-08",
+    }
+    sample_b = {
+        "profile_dir": missing_profile,
+        "status": "nurturing",
+        "created_at": "2026-12-15",
+        "pro_started_at": None,
+    }
+    check("core.dates.enrich_slot 与 A._enrich_slot 的 slot_a 样例输出一致", core_dates.enrich_slot("slot_a", sample_a, today) == A._enrich_slot("slot_a", sample_a, today))
+    check("core.dates.enrich_slot 与 A._enrich_slot 的 slot_b 样例输出一致", core_dates.enrich_slot("slot_b", sample_b, today) == A._enrich_slot("slot_b", sample_b, today))
+    injected = core_dates.enrich_slot("slot_a", sample_a, today, path_exists=lambda _path: True)
+    check("core.dates.enrich_slot 文件存在性完全由调用方注入", injected["profile_exists"] is True and core_dates.enrich_slot("slot_a", sample_a, today)["profile_exists"] is False)
+
+    base_path = r"C:\CleanBrowser\OpenAI_Pro_New"
+    verbatim = (chr(92) * 2 + "?" + chr(92)) + base_path
+    check(
+        "core.paths.canonicalize_path_for_identity 尾点/verbatim 样例与 app 一致",
+        core_paths.canonicalize_path_for_identity(base_path + ".") == A.canonicalize_path_for_identity(base_path + ".")
+        and core_paths.canonicalize_path_for_identity(verbatim) == A.canonicalize_path_for_identity(verbatim),
+    )
+    check(
+        "core.paths.canonicalize_path_for_identity 尾空格/混合斜杠样例与 app 一致",
+        core_paths.canonicalize_path_for_identity(base_path + " ") == A.canonicalize_path_for_identity(base_path + " ")
+        and core_paths.canonicalize_path_for_identity(base_path.replace(chr(92), "/")) == A.canonicalize_path_for_identity(base_path.replace(chr(92), "/")),
+    )
+
+    procs = [
+        (101, r'chrome.exe --user-data-dir="C:\CleanBrowser\OpenAI_Pro_New" https://chatgpt.com'),
+        (102, r'chrome.exe --user-data-dir="C:\CleanBrowser\OpenAI_Pro_New2"'),
+        (103, "msedge.exe --user-data-dir=C:/CleanBrowser/OpenAI_Pro_New/Default"),
+    ]
+    check(
+        "core.paths.find_process_hits 与 A.find_processes_using_path 结果一致",
+        core_paths.find_process_hits(base_path, procs) == A.find_processes_using_path(base_path, provider=lambda: procs),
+    )
+    check("core.allowlist.CODEX_FILE_NAMES 与 A.CODEX_FILE_NAMES 相等", core_allowlist.CODEX_FILE_NAMES == A.CODEX_FILE_NAMES)
+    check(
+        "core.allowlist 目录/web/保护名单与 app 模块级旧名字相等",
+        (core_allowlist.CODEX_DIR_NAMES, core_allowlist.CODEX_WEB_NAME, core_allowlist.CODEX_PROTECTED_NAMES)
+        == (A.CODEX_DIR_NAMES, A.CODEX_WEB_NAME, A.CODEX_PROTECTED_NAMES),
+    )
+
+
+# ---------------------------------------------------------------------
 # 3. 白名单与路径规范化校验
 # ---------------------------------------------------------------------
 def t_whitelist(tmp: Path) -> None:
@@ -1175,6 +1246,7 @@ def main() -> int:
     try:
         t_state(tmp_root)
         t_days()
+        t_core_extract(tmp_root)
         t_whitelist(tmp_root)
         t_codex_clean(tmp_root)
         t_process_match()
